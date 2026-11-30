@@ -271,6 +271,7 @@ def _reference_bf16_masked(hidden: torch.Tensor, weight: torch.Tensor, mask: tor
 
 def run_gate2(iters: int, *, n_main: int = 32768) -> dict:
     from sglang_sm89.vocab_projection import (
+        dense_vocab_bf16_to_fp32_lm_head,
         ensure_extension_loaded,
         select_sparse_vocab_proj,
         sparse_vocab_bf16_lm_head,
@@ -363,15 +364,29 @@ def run_gate2(iters: int, *, n_main: int = 32768) -> dict:
     cg_diff = float((out_cg[torch.isfinite(ref_cg)] - ref_cg[torch.isfinite(ref_cg)]).abs().max().item())
     cg_ok = torch.equal(torch.isfinite(out_cg), torch.isfinite(ref_cg)) and (cg_diff <= 0.05)
 
-    # Part D: Cold-DRAM microbenchmark (sparse M in {1, 8, 64} + mixed-64 Unified-64 vs dense matmul)
-    flush_buf = torch.empty((48 * 1024 * 1024 // 4,), dtype=torch.float32, device=device)
+    # Part D: Cold-DRAM microbenchmark (sparse M in {1, 8, 64} BF16 & direct-FP32 + dense direct-FP32 vs matmul+copy)
+    flush_buf = torch.empty((80 * 1024 * 1024 // 4,), dtype=torch.float32, device=device)
+    out_fp32 = torch.empty((64, n_main), dtype=torch.float32, device=device)
     cold_bench = []
     for m in (1, 8, 64):
         hm = h64[:m]
         dense_t = event_times_us(lambda: torch.matmul(hm, w_main_bf16.T), iters, flush_buf=flush_buf)
+        dense_copy_t = event_times_us(
+            lambda: out_fp32[:m].copy_(torch.matmul(hm, w_main_bf16.T)), iters, flush_buf=flush_buf
+        )
+        dense_direct_f32_t = event_times_us(
+            lambda: dense_vocab_bf16_to_fp32_lm_head(hm, w_main_bf16, out_fp32[:m]),
+            iters,
+            flush_buf=flush_buf,
+        )
         mskm = mix_gpu if m == 64 else _make_mask(m, n_main, 0.005, device=device)
         sp_t = event_times_us(
             lambda: sparse_vocab_bf16_lm_head(hm, w_main_bf16, mskm, out=out_cg[:m]),
+            iters,
+            flush_buf=flush_buf,
+        )
+        sp_f32_t = event_times_us(
+            lambda: sparse_vocab_bf16_lm_head(hm, w_main_bf16, mskm, out=out_fp32[:m]),
             iters,
             flush_buf=flush_buf,
         )
@@ -380,11 +395,20 @@ def run_gate2(iters: int, *, n_main: int = 32768) -> dict:
             "m": m,
             "n": n_main,
             "dense_bf16_us": dense_t["median_us"],
+            "dense_bf16_plus_fp32_copy_us": dense_copy_t["median_us"],
+            "dense_direct_fp32_us": dense_direct_f32_t["median_us"],
+            "dense_direct_fp32_vs_copy_speedup": round(
+                dense_copy_t["median_us"] / dense_direct_f32_t["median_us"], 3
+            ),
             "sparse_bf16_us": sp_t["median_us"],
+            "sparse_direct_fp32_us": sp_f32_t["median_us"],
             "speedup": round(dense_t["median_us"] / sp_t["median_us"], 2),
+            "direct_fp32_vs_dense_copy_speedup": round(
+                dense_copy_t["median_us"] / sp_f32_t["median_us"], 2
+            ),
         })
 
-    del w_main_bf16, out_cg, out64, ref64, ref_cg, flush_buf
+    del w_main_bf16, out_cg, out_fp32, out64, ref64, ref_cg, flush_buf
     torch.cuda.empty_cache()
 
     passed = all(r["correct"] for r in parity_rows) and mix_ok and cg_ok

@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 
 namespace sglang_sm89 {
@@ -147,13 +148,13 @@ __device__ __forceinline__ void mma_m16n8k8_tf32(
 #endif
 }
 
+constexpr int kRingChunk = 8;
+
 template <int kMaxSpec>
 union SharedScratch {
     uint4 h0_u4[64][4];
-    struct {
-        float k_hist[8][kSmemKStride];
-        float d_hist[8][kBV + 1];
-    } ring;
+    float ring_k[kRingChunk][kSmemKStride];
+    float ring_d[kRingChunk][kBV + 1];
     struct {
         float hw_q[kMaxSpec][kBV + 1];
         float hw_k[kMaxSpec][kBV + 1];
@@ -367,7 +368,7 @@ __device__ __forceinline__ void store_mma_frag_to_smem(
 template <typename ActT, typename StateT, typename CacheT, bool IS_FLUSH, int kMaxSpec>
 __global__ void __launch_bounds__(
     kBlockThreads,
-    (kMaxSpec <= 8 && std::is_same_v<StateT, __nv_bfloat16>) ? 6 : ((kMaxSpec <= 8) ? 4 : 2))
+    (kMaxSpec <= 8 && std::is_same_v<StateT, __nv_bfloat16>) ? 7 : ((kMaxSpec <= 8) ? 4 : 2))
 wy_gdn_replayssm_verify_kernel(
     const ActT* __restrict__ q,
     const ActT* __restrict__ k,
@@ -475,8 +476,6 @@ wy_gdn_replayssm_verify_kernel(
 
     __shared__ float smem_q[kMaxSpec][kSmemKStride];
     __shared__ float smem_k[kMaxSpec][kSmemKStride];
-    __shared__ float s_kk[kMaxSpec][kMaxSpec];
-    __shared__ float s_kq[kMaxSpec][kMaxSpec];
     __shared__ float s_A[kMaxSpec][kMaxSpec];
     __shared__ float s_F[kMaxSpec][kMaxSpec];
     __shared__ SharedScratch<kMaxSpec> s_scratch;
@@ -616,8 +615,9 @@ wy_gdn_replayssm_verify_kernel(
                 }
             }
 
-            for (int c_blk = 0; c_blk < b_write_pos; c_blk += 8) {
-                const int cnt = (c_blk + 8 <= b_write_pos) ? 8 : (b_write_pos - c_blk);
+            for (int c_blk = 0; c_blk < b_write_pos; c_blk += kRingChunk) {
+                const int cnt = (c_blk + kRingChunk <= b_write_pos) ? kRingChunk : (b_write_pos - c_blk);
+                // Stage 4a: load k_hist[0..cnt-1][0..127] using all 128 threads (coalesced)
                 for (int u = 0; u < cnt; ++u) {
                     const int c = c_blk + u;
                     const int phys_c = (b_cache_base + c) & cache_mask;
@@ -629,27 +629,15 @@ wy_gdn_replayssm_verify_kernel(
                                             + (static_cast<size_t>(i_h) * max_cache_len + phys_c) * kHeadDim + tid;
                         kh += to_float(rawk_cache[rk_off]);
                     }
-                    s_scratch.ring.k_hist[u][tid] = kh;
-
-                    if (tid < kBV) {
-                        const size_t d_off = static_cast<size_t>(replay_idx) * stride_d_slot
-                                           + (static_cast<size_t>(i_hv) * max_cache_len + phys_c) * kHeadDim + (v_base + tid);
-                        float dh = to_float(d_cache[d_off]);
-                        if (store_d_residual && rawv_cache != nullptr) {
-                            const size_t rv_off = static_cast<size_t>(replay_idx) * stride_rawv_slot
-                                                + (static_cast<size_t>(i_hv) * max_cache_len + phys_c) * kHeadDim + (v_base + tid);
-                            dh += to_float(rawv_cache[rv_off]);
-                        }
-                        s_scratch.ring.d_hist[u][tid] = s_replay_decay[c] * dh;
-                    }
+                    s_scratch.ring_k[u][tid] = kh;
                 }
-                for (int u = cnt; u < 8; ++u) {
-                    s_scratch.ring.k_hist[u][tid] = 0.0f;
-                    if (tid < kBV) s_scratch.ring.d_hist[u][tid] = 0.0f;
+                for (int u = cnt; u < kRingChunk; ++u) {
+                    s_scratch.ring_k[u][tid] = 0.0f;
                 }
                 __syncthreads();
 
-                // Compute Q @ K_hist^T (warp 0) and K @ K_hist^T (warp 1) -> reuse s_A (Pq) and s_F (Pk)
+                // Stage 4b: compute Q @ K_hist^T (warp 0 -> s_A) and K @ K_hist^T (warp 1 -> s_F)
+                // Full m16n8k8 n=8 tile matches kRingChunk=8 with 2x Tensor Core utilization.
                 if (warp < 2) {
                     const bool is_q = (warp == 0);
                     const int t_row0 = groupID;
@@ -669,8 +657,8 @@ wy_gdn_replayssm_verify_kernel(
                             }
                         }
 
-                        const uint32_t b0 = f32_to_tf32(s_scratch.ring.k_hist[groupID][k_off]);
-                        const uint32_t b1 = f32_to_tf32(s_scratch.ring.k_hist[groupID][k_off + 4]);
+                        const uint32_t b0 = f32_to_tf32(s_scratch.ring_k[groupID][k_off]);
+                        const uint32_t b1 = f32_to_tf32(s_scratch.ring_k[groupID][k_off + 4]);
                         mma_m16n8k8_tf32(p_acc, a0, a1, a2, a3, b0, b1);
                     }
                     const int u0 = tid_in_group * 2;
@@ -689,14 +677,40 @@ wy_gdn_replayssm_verify_kernel(
                 }
                 __syncthreads();
 
-                // Accumulate d_scaled^T[64, 8] @ [Pq^T, Pk^T][8, 16] directly into d_q0..d_k1
+                // Stage 4c: reuse s_scratch for d_hist[8][64] loaded 2 rows/iter across all 128 threads
+                {
+                    const int v_loc = tid & 63;
+                    const int u_half = tid >> 6;
+                    #pragma unroll
+                    for (int u_pair = 0; u_pair < kRingChunk; u_pair += 2) {
+                        const int u = u_pair + u_half;
+                        if (u < cnt) {
+                            const int c = c_blk + u;
+                            const int phys_c = (b_cache_base + c) & cache_mask;
+                            const size_t d_off = static_cast<size_t>(replay_idx) * stride_d_slot
+                                               + (static_cast<size_t>(i_hv) * max_cache_len + phys_c) * kHeadDim + (v_base + v_loc);
+                            float dh = to_float(d_cache[d_off]);
+                            if (store_d_residual && rawv_cache != nullptr) {
+                                const size_t rv_off = static_cast<size_t>(replay_idx) * stride_rawv_slot
+                                                    + (static_cast<size_t>(i_hv) * max_cache_len + phys_c) * kHeadDim + (v_base + v_loc);
+                                dh += to_float(rawv_cache[rv_off]);
+                            }
+                            s_scratch.ring_d[u][v_loc] = s_replay_decay[c] * dh;
+                        } else {
+                            s_scratch.ring_d[u][v_loc] = 0.0f;
+                        }
+                    }
+                }
+                __syncthreads();
+
+                // Stage 4d: accumulate d_scaled^T[64, 8] @ [Pq^T, Pk^T][8, 8..16] via full m16n8k8
                 {
                     const int r0 = warp * 16 + groupID;
                     const int r1 = r0 + 8;
-                    const uint32_t a0 = f32_to_tf32(s_scratch.ring.d_hist[tid_in_group][r0]);
-                    const uint32_t a1 = f32_to_tf32(s_scratch.ring.d_hist[tid_in_group][r1]);
-                    const uint32_t a2 = f32_to_tf32(s_scratch.ring.d_hist[tid_in_group + 4][r0]);
-                    const uint32_t a3 = f32_to_tf32(s_scratch.ring.d_hist[tid_in_group + 4][r1]);
+                    const uint32_t a0 = f32_to_tf32(s_scratch.ring_d[tid_in_group][r0]);
+                    const uint32_t a1 = f32_to_tf32(s_scratch.ring_d[tid_in_group][r1]);
+                    const uint32_t a2 = f32_to_tf32(s_scratch.ring_d[tid_in_group + 4][r0]);
+                    const uint32_t a3 = f32_to_tf32(s_scratch.ring_d[tid_in_group + 4][r1]);
 
                     const uint32_t bq0 = (groupID < spec_len) ? f32_to_tf32(s_A[groupID][tid_in_group]) : 0u;
                     const uint32_t bq1 = (groupID < spec_len) ? f32_to_tf32(s_A[groupID][tid_in_group + 4]) : 0u;
@@ -717,12 +731,12 @@ wy_gdn_replayssm_verify_kernel(
                         }
                     }
                 }
-                if (c_blk + 8 < b_write_pos) __syncthreads();
+                __syncthreads();
             }
         }
     }
 
-    // 5. Compute kk_mat = K @ K^T and kq_mat = K @ Q^T via Tensor Cores (4 warps in parallel)
+    // 5. Compute kk_mat = K @ K^T (in s_A) and kq_mat = K @ Q^T (in s_F) via Tensor Cores (4 warps)
     {
         const bool is_kk = (warp >= 2);
         const int n_base = ((warp & 1) == 0) ? 0 : 8;
@@ -759,7 +773,7 @@ wy_gdn_replayssm_verify_kernel(
             const int r1 = groupID + 8;
             const int c0 = n_base + tid_in_group * 2;
             const int c1 = c0 + 1;
-            float (*dst)[kMaxSpec] = is_kk ? s_kk : s_kq;
+            float (*dst)[kMaxSpec] = is_kk ? s_A : s_F;
             if (r0 < spec_len && c0 < spec_len) dst[r0][c0] = acc[0];
             if (r0 < spec_len && c1 < spec_len) dst[r0][c1] = acc[1];
             if constexpr (kMaxSpec > 8) {
@@ -770,7 +784,7 @@ wy_gdn_replayssm_verify_kernel(
     }
     __syncthreads();
 
-    // 6. Store hw_q / hw_k (reusing s_scratch safely after ring + Step 5) & build A_mat, F_mat
+    // 6. Store hw_q / hw_k (reusing s_scratch safely after ring + Step 5) & scale s_A, s_F in place
     store_mma_frag_to_smem<kMaxSpec>(s_scratch.hw.hw_q, d_q0, d_q1, warp, groupID, tid_in_group, spec_len);
     store_mma_frag_to_smem<kMaxSpec>(s_scratch.hw.hw_k, d_k0, d_k1, warp, groupID, tid_in_group, spec_len);
     const int n_sq = spec_len * spec_len;
@@ -778,8 +792,8 @@ wy_gdn_replayssm_verify_kernel(
         const int i = idx / spec_len;
         const int j = idx - i * spec_len;
         const float exp_ij = (i >= j) ? expf(s_G[i] - s_G[j]) : 0.0f;
-        s_A[i][j] = (i > j) ? (s_beta[i] * exp_ij * s_kk[i][j]) : 0.0f;
-        s_F[j][i] = (j <= i) ? (exp_ij * s_kq[j][i]) : 0.0f;
+        s_A[i][j] = (i > j) ? (s_beta[i] * exp_ij * s_A[i][j]) : 0.0f;
+        s_F[j][i] = (j <= i) ? (exp_ij * s_F[j][i]) : 0.0f;
     }
     __syncthreads();
 
@@ -1093,6 +1107,15 @@ void launch_verify_kernel_inst(
 
     dim3 grid(2, static_cast<unsigned>(B), static_cast<unsigned>(HV));
     dim3 block(kBlockThreads, 1, 1);
+
+    // Request 100 KiB Ada SMEM carveout once per instantiation (avoids default 64 KiB cap).
+    static std::once_flag carveout_flag;
+    std::call_once(carveout_flag, []() {
+        cudaFuncSetAttribute(
+            wy_gdn_replayssm_verify_kernel<ActT, StateT, CacheT, IS_FLUSH, kMaxSpec>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+    });
 
     wy_gdn_replayssm_verify_kernel<ActT, StateT, CacheT, IS_FLUSH, kMaxSpec><<<grid, block, 0, stream>>>(
         reinterpret_cast<const ActT*>(q.data_ptr()),

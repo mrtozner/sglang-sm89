@@ -406,6 +406,62 @@ def compare_reports(paths: list[str], arm_labels: list[str] | None = None) -> di
     return {"arms": labels, "delta_summary": delta}
 
 
+def run_workload(args: argparse.Namespace, temps: list[float]) -> tuple[list[dict], dict, list[dict]]:
+    """Run paired tool trajectories and retain elapsed time per concurrent wave."""
+    if not args.dry_run:
+        prewarm_schemas(args, temps)
+        if not args.no_flush_cache:
+            flush_cache(args.base_url, args.timeout)
+
+    rng = random.Random(args.seed)
+    waves: list[dict] = []
+    trials: list[dict] = []
+    arm_orders: dict[str, list[tuple[str, str]]] = {}
+
+    with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
+        for temp in temps:
+            swaps = [False, True] * (args.pairs // 2)
+            if args.pairs % 2:
+                swaps.append(bool(rng.randrange(2)))
+            rng.shuffle(swaps)
+            orders: list[tuple[str, str]] = []
+            for pair, swap in enumerate(swaps):
+                order = ARMS[::-1] if swap else ARMS
+                orders.append(order)
+                tags = ["A", "B"]
+                rng.shuffle(tags)
+                for arm, tag in zip(order, tags):
+                    if not args.dry_run and not args.no_flush_cache:
+                        flush_cache(args.base_url, args.timeout)
+                    namespace = f"{tag}-{args.run_id}-t{int(round(temp * 100))}-{pair:04d}"
+                    for iteration in range(args.iterations):
+                        wave_start = time.perf_counter()
+                        futures = [
+                            executor.submit(
+                                run_trajectory,
+                                args,
+                                temperature=temp,
+                                pair=pair,
+                                arm=arm,
+                                namespace=namespace,
+                                iteration=iteration,
+                                slot=slot,
+                            )
+                            for slot in range(args.concurrency)
+                        ]
+                        trials.extend(f.result() for f in futures)
+                        waves.append({
+                            "temperature": temp,
+                            "arm": arm,
+                            "pair": pair,
+                            "iteration": iteration,
+                            "wall_ms": (time.perf_counter() - wave_start) * 1000.0,
+                        })
+            arm_orders[f"temp_{temp}"] = orders
+
+    return trials, arm_orders, waves
+
+
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "compare":
         cmp_parser = argparse.ArgumentParser(description="Compare saved agentic benchmark JSONs (A/B or A/B/A)")
@@ -443,47 +499,7 @@ def main() -> None:
     if not args.model:
         args.model = "dry-run-model" if args.dry_run else detect_model(args.base_url, args.timeout)
 
-    if not args.dry_run:
-        prewarm_schemas(args, temps)
-        if not args.no_flush_cache:
-            flush_cache(args.base_url, args.timeout)
-
-    rng = random.Random(args.seed)
-    trials: list[dict] = []
-    arm_orders: dict[str, list[tuple[str, str]]] = {}
-
-    with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
-        for temp in temps:
-            swaps = [False, True] * (args.pairs // 2)
-            if args.pairs % 2:
-                swaps.append(bool(rng.randrange(2)))
-            rng.shuffle(swaps)
-            orders: list[tuple[str, str]] = []
-            for pair, swap in enumerate(swaps):
-                order = ARMS[::-1] if swap else ARMS
-                orders.append(order)
-                tags = ["A", "B"]
-                rng.shuffle(tags)
-                for arm, tag in zip(order, tags):
-                    if not args.dry_run and not args.no_flush_cache:
-                        flush_cache(args.base_url, args.timeout)
-                    namespace = f"{tag}-{args.run_id}-t{int(round(temp * 100))}-{pair:04d}"
-                    for iteration in range(args.iterations):
-                        futures = [
-                            executor.submit(
-                                run_trajectory,
-                                args,
-                                temperature=temp,
-                                pair=pair,
-                                arm=arm,
-                                namespace=namespace,
-                                iteration=iteration,
-                                slot=slot,
-                            )
-                            for slot in range(args.concurrency)
-                        ]
-                        trials.extend(f.result() for f in futures)
-            arm_orders[f"temp_{temp}"] = orders
+    trials, arm_orders, _ = run_workload(args, temps)
 
     config_summary = {
         "base_url": args.base_url,

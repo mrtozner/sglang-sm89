@@ -20,7 +20,7 @@ NVCC_OPTS = [
 
 setup(
     name="sglang-sm89",
-    version="0.3.3",
+    version="0.4.0",
     description="Ada Lovelace (sm_89) SGLang speculative & constrained decoding acceleration",
     license="Apache-2.0",
     packages=find_packages(include=["sglang_sm89*"]),
@@ -32,6 +32,7 @@ setup(
         CUDAExtension(
             name="sglang_sm89._C",
             sources=EXT_SOURCES,
+            libraries=["cublas"],
             extra_compile_args={"cxx": CXX_OPTS, "nvcc": NVCC_OPTS},
         )
     ],

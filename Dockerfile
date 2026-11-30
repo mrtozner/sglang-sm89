@@ -1,7 +1,7 @@
 FROM lmsysorg/sglang@sha256:3ce6da3e5ea0fee2dac6a23b528cb294fedd31ca74a55a4511f709c5e01e8652
 
 LABEL org.opencontainers.image.title="sglang-sm89" \
-      org.opencontainers.image.description="SGLang v0.5.23 with Ada Lovelace (sm_89) live FP8 autotuner, GDN ReplaySSM WY verify, coupled grammar resampling, and kTileV=64 sparse vocab projection" \
+      org.opencontainers.image.description="SGLang v0.5.23 / main with Ada Lovelace (sm_89) rotated-L2 FP8 autotuner, GDN ReplaySSM WY verify, zero-redundancy coupled grammar cache, and direct-FP32 kTileV=64 sparse vocab projection" \
       org.opencontainers.image.source="https://github.com/mrtozner/sglang-sm89" \
       org.opencontainers.image.licenses="Apache-2.0"
 
@@ -11,9 +11,11 @@ ENV SGLANG_SM89_ENABLE=1 \
     SGLANG_SM89_DFLASH_FP8=1 \
     SGLANG_SM89_REPLAYSSM=1 \
     SGLANG_SM89_COUPLED_GRAMMAR=1 \
+    SGLANG_SM89_BITMASK_CACHE=1 \
+    SGLANG_SM89_GRAMMAR_MIN_SURVIVAL=0.0 \
     SGLANG_SM89_SPARSE_PROJ=1 \
     SGLANG_SM89_WY_GDN=1 \
-    SGLANG_SM89_WY_GDN_MAX_BF16_TOKENS=32 \
+    SGLANG_SM89_WY_GDN_MAX_BF16_TOKENS=96 \
     SGLANG_SM89_FP8_VERIFY_HEAD=0 \
     SGLANG_SM89_SAM_GRAFT=0
 

@@ -106,7 +106,7 @@ inline void place_unique_front(
 
 }  // namespace
 
-std::tuple<int64_t, bool, bool> coupled_refine_step_cpu(
+std::tuple<int64_t, bool, bool, double> coupled_refine_step_with_survival_cpu(
     at::Tensor& mask_row_cpu,
     at::Tensor& draft_row_cpu,
     const c10::optional<at::Tensor>& cand_row_cpu,
@@ -156,11 +156,12 @@ std::tuple<int64_t, bool, bool> coupled_refine_step_cpu(
         q_ptr = q.data_ptr<float>();
     }
 
-    auto finish = [&](int64_t picked, bool d_chg, bool q_chg) -> std::tuple<int64_t, bool, bool> {
+    auto finish = [&](int64_t picked, bool d_chg, bool q_chg, double slot_surv)
+        -> std::tuple<int64_t, bool, bool, double> {
         if (reset_mask) {
             std::memset(mask_i32, 0xFF, static_cast<size_t>(n_words) * sizeof(int32_t));
         }
-        return {picked, d_chg, q_chg};
+        return {picked, d_chg, q_chg, slot_surv};
     };
 
     int64_t unique_tok = -1;
@@ -168,7 +169,7 @@ std::tuple<int64_t, bool, bool> coupled_refine_step_cpu(
     if (allow_forced_single) {
         scan_mask_64(words_u32, vocab_size, true, unique_tok, first_tok);
         if (first_tok < 0) {
-            return finish(-1, false, false);
+            return finish(-1, false, false, 0.0);
         }
         if (unique_tok >= 0) {
             bool d_chg = false;
@@ -180,13 +181,14 @@ std::tuple<int64_t, bool, bool> coupled_refine_step_cpu(
             if (cand_ptr != nullptr || q_ptr != nullptr) {
                 place_unique_front(cand_ptr, q_ptr, k_width, unique_tok);
             }
-            return finish(unique_tok, d_chg, q_chg);
+            return finish(unique_tok, d_chg, q_chg, 1.0);
         }
     }
 
     if (is_greedy || cand_ptr == nullptr || q_ptr == nullptr) {
         int64_t picked = -1;
         bool d_chg = false;
+        double slot_surv = 1.0;
         if (token_bit_is_set(words_u32, cur_tok, vocab_size)) {
             picked = cur_tok;
         } else {
@@ -194,6 +196,7 @@ std::tuple<int64_t, bool, bool> coupled_refine_step_cpu(
                 for (int64_t i = 0; i < k_width; ++i) {
                     if (token_bit_is_set(words_u32, cand_ptr[i], vocab_size)) {
                         picked = cand_ptr[i];
+                        slot_surv = 0.5;
                         break;
                     }
                 }
@@ -204,9 +207,10 @@ std::tuple<int64_t, bool, bool> coupled_refine_step_cpu(
                     scan_mask_64(words_u32, vocab_size, false, dummy_u, first_tok);
                 }
                 picked = first_tok;
+                slot_surv = 0.0;
             }
             if (picked < 0) {
-                return finish(-1, false, false);
+                return finish(-1, false, false, 0.0);
             }
             draft_ptr[pos] = picked;
             d_chg = true;
@@ -215,7 +219,7 @@ std::tuple<int64_t, bool, bool> coupled_refine_step_cpu(
         if (cand_ptr != nullptr || q_ptr != nullptr) {
             place_unique_front(cand_ptr, q_ptr, k_width, picked);
         }
-        return finish(picked, d_chg, q_chg);
+        return finish(picked, d_chg, q_chg, slot_surv);
     }
 
     double z_mass = 0.0;
@@ -239,6 +243,7 @@ std::tuple<int64_t, bool, bool> coupled_refine_step_cpu(
 
     if (z_mass > 1e-12) {
         const double inv_z = 1.0 / z_mass;
+        const double slot_surv = (z_mass < 1.0) ? z_mass : 1.0;
         for (int64_t i = 0; i < k_width; ++i) {
             if (q_ptr[i] > 0.0f) {
                 q_ptr[i] = static_cast<float>(static_cast<double>(q_ptr[i]) * inv_z);
@@ -246,7 +251,7 @@ std::tuple<int64_t, bool, bool> coupled_refine_step_cpu(
         }
 
         if (cur_legal && match_idx >= 0 && q_ptr[match_idx] > 0.0f) {
-            return finish(cur_tok, false, true);
+            return finish(cur_tok, false, true, slot_surv);
         }
 
         double cdf = 0.0;
@@ -262,7 +267,7 @@ std::tuple<int64_t, bool, bool> coupled_refine_step_cpu(
         }
         const int64_t picked = cand_ptr[sel];
         draft_ptr[pos] = picked;
-        return finish(picked, true, true);
+        return finish(picked, true, true, slot_surv);
     }
 
     if (first_tok < 0) {
@@ -270,11 +275,36 @@ std::tuple<int64_t, bool, bool> coupled_refine_step_cpu(
         scan_mask_64(words_u32, vocab_size, false, dummy_u, first_tok);
     }
     if (first_tok < 0) {
-        return finish(-1, false, false);
+        return finish(-1, false, false, 0.0);
     }
     place_unique_front(cand_ptr, q_ptr, k_width, first_tok);
     draft_ptr[pos] = first_tok;
-    return finish(first_tok, true, true);
+    return finish(first_tok, true, true, 0.0);
+}
+
+std::tuple<int64_t, bool, bool> coupled_refine_step_cpu(
+    at::Tensor& mask_row_cpu,
+    at::Tensor& draft_row_cpu,
+    const c10::optional<at::Tensor>& cand_row_cpu,
+    const c10::optional<at::Tensor>& q_row_cpu,
+    int64_t pos,
+    int64_t vocab_size,
+    bool is_greedy,
+    bool allow_forced_single,
+    double u_draw,
+    bool reset_mask) {
+    auto [picked, d_chg, q_chg, _surv] = coupled_refine_step_with_survival_cpu(
+        mask_row_cpu,
+        draft_row_cpu,
+        cand_row_cpu,
+        q_row_cpu,
+        pos,
+        vocab_size,
+        is_greedy,
+        allow_forced_single,
+        u_draw,
+        reset_mask);
+    return {picked, d_chg, q_chg};
 }
 
 }  // namespace sglang_sm89

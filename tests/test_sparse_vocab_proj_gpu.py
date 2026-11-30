@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from sglang_sm89.vocab_projection import (
+    dense_vocab_bf16_to_fp32_lm_head,
     select_sparse_vocab_proj,
     sparse_vocab_bf16_lm_head,
     sparse_vocab_fp8_lm_head,
@@ -64,9 +65,25 @@ def _verify_vocab_suite(n: int, m_sizes: tuple[int, ...], *, poison_tail: bool =
             assert torch.equal(torch.isfinite(out_b), active), f"BF16 active mismatch M={m} N={n}"
             assert (out_b[active] - ref[active]).abs().max().item() <= 0.05
 
+            out_b_f32 = sparse_vocab_bf16_lm_head(hidden, w_bf16, mask, out_dtype=torch.float32)
+            assert out_b_f32.dtype == torch.float32
+            assert torch.equal(torch.isfinite(out_b_f32), active), f"FP32 active mismatch M={m} N={n}"
+            assert torch.equal(out_b_f32, out_b.float()), f"Direct-FP32 must be bit-identical to BF16->FP32 M={m} N={n}"
+
             out_f = sparse_vocab_fp8_lm_head(hidden, w_fp8, w_scale, mask)
             assert torch.equal(torch.isfinite(out_f), active), f"FP8 active mismatch M={m} N={n}"
             assert (out_f[active] - ref[active]).abs().max().item() <= 0.15
+
+            out_f_f32 = sparse_vocab_fp8_lm_head(
+                hidden, w_fp8, w_scale, mask, out_dtype=torch.float32
+            )
+            assert out_f_f32.dtype == torch.float32
+            assert torch.equal(out_f_f32, out_f.float()), f"FP8 Direct-FP32 must be bit-identical to BF16->FP32 M={m} N={n}"
+
+        dense_out = torch.empty((m, n), dtype=torch.float32, device=device)
+        dense_vocab_bf16_to_fp32_lm_head(hidden, w_bf16, dense_out)
+        dense_ref = torch.matmul(hidden, w_bf16.T).float()
+        assert (dense_out - dense_ref).abs().max().item() <= 0.05, f"Dense FP32 GEMM mismatch M={m} N={n}"
 
     if 64 in m_sizes:
         words = (n + 31) // 32
@@ -261,6 +278,7 @@ def test_real_cudagraph_bs16_eager24_replay16_arena_isolation() -> None:
             _STEP_TLS.stack.pop()
             clear_target_verify_tls()
 
+            assert captured_slot[0].dtype == torch.float32
             assert torch.equal(
                 captured_slot[0][:, :2],
                 torch.tensor([[2.0, 3.0]], dtype=torch.bfloat16, device=device).expand(128, 2),

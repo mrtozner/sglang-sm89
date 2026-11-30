@@ -21,20 +21,26 @@ class _CoupledContextTLS(threading.local):
         self.eager_cand_ids: Optional[torch.Tensor] = None
         self.draft_ran_graph: Optional[bool] = None
         self.mask_row: Optional[torch.Tensor] = None
+        self.mask_cache_pin: Optional[torch.Tensor] = None
+        self.mask_h2d_event: Optional[Any] = None
+        self.bitmask_cache: Optional[dict[str, Any]] = None
         self.draft_pin: Optional[torch.Tensor] = None
         self.cand_pin: Optional[torch.Tensor] = None
         self.q_pin: Optional[torch.Tensor] = None
         self.h2d_event: Optional[Any] = None
+        self.sam_cache: Optional[Any] = None
+        self.chain_topo_cache: dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 _STEP_TLS = _CoupledContextTLS()
 _HOST_RNG = random.Random()
 _CPP_REFINE_FN: Optional[Callable[..., Tuple[int, bool, bool]]] = None
+_CPP_REFINE_SURV_FN: Optional[Callable[..., Tuple[int, bool, bool, float]]] = None
 _CPP_REFINE_CHECKED = False
 
 
 def _get_cpp_refine():
-    global _CPP_REFINE_CHECKED, _CPP_REFINE_FN
+    global _CPP_REFINE_CHECKED, _CPP_REFINE_FN, _CPP_REFINE_SURV_FN
     if _CPP_REFINE_CHECKED:
         return _CPP_REFINE_FN
     _CPP_REFINE_CHECKED = True
@@ -42,9 +48,16 @@ def _get_cpp_refine():
         import sglang_sm89._C as _c_mod
 
         _CPP_REFINE_FN = getattr(_c_mod, "coupled_refine_step_cpu", None)
+        _CPP_REFINE_SURV_FN = getattr(_c_mod, "coupled_refine_step_with_survival_cpu", None)
     except Exception:
         _CPP_REFINE_FN = None
+        _CPP_REFINE_SURV_FN = None
     return _CPP_REFINE_FN
+
+
+def _get_cpp_refine_with_survival():
+    _get_cpp_refine()
+    return _CPP_REFINE_SURV_FN
 
 
 def _borrow_bitmask_row(vocab_words: int) -> torch.Tensor:
@@ -53,6 +66,33 @@ def _borrow_bitmask_row(vocab_words: int) -> torch.Tensor:
         buf = torch.full((1, vocab_words), -1, dtype=torch.int32)
         _STEP_TLS.mask_row = buf
     return buf
+
+
+def _borrow_bitmask_cache(total_rows: int, vocab_words: int, *, pin: bool) -> torch.Tensor:
+    if pin and _STEP_TLS.mask_h2d_event is not None and not _STEP_TLS.mask_h2d_event.query():
+        _STEP_TLS.mask_h2d_event.synchronize()
+    buf = _STEP_TLS.mask_cache_pin
+    if (
+        buf is None
+        or buf.dtype != torch.int32
+        or buf.shape[0] < total_rows
+        or buf.shape[1] != vocab_words
+        or (pin and not buf.is_pinned())
+    ):
+        alloc_rows = max(int(total_rows), 64)
+        buf = torch.empty((alloc_rows, vocab_words), dtype=torch.int32, pin_memory=pin)
+        _STEP_TLS.mask_cache_pin = buf
+    return buf[:total_rows]
+
+
+def record_bitmask_h2d_event(device: torch.device) -> None:
+    if device.type != "cuda":
+        return
+    ev = _STEP_TLS.mask_h2d_event
+    if ev is None:
+        ev = torch.cuda.Event()
+        _STEP_TLS.mask_h2d_event = ev
+    ev.record(torch.cuda.current_stream(device))
 
 
 def _borrow_pinned_buf(
@@ -162,7 +202,15 @@ def resolve_batch_greedy_flags(
     sampling_info: Any, bs: int, reqs: Optional[list[Any]] = None
 ) -> list[bool]:
     """Resolve per-request greedy flags with step-level caching keyed on req identities."""
-    if sampling_info is None or getattr(sampling_info, "is_all_greedy", True):
+    if sampling_info is None:
+        return [True] * bs
+    facts = getattr(sampling_info, "facts", None)
+    is_all_greedy = (
+        bool(facts.all_greedy)
+        if facts is not None and hasattr(facts, "all_greedy")
+        else bool(getattr(sampling_info, "is_all_greedy", True))
+    )
+    if is_all_greedy:
         return [True] * bs
 
     temps = getattr(sampling_info, "temperatures", None)
@@ -211,7 +259,7 @@ def _python_refine_slot(
     vocab_size: int,
     is_greedy: bool,
     allow_forced_single: bool,
-) -> Tuple[int, bool, bool]:
+) -> Tuple[int, bool, bool, float]:
     cur_tok = int(draft_row[pos].item())
     d_chg = False
     q_chg = False
@@ -225,9 +273,10 @@ def _python_refine_slot(
             _put_unique_at_front(cand_row, q_row, forced_tok)
             if q_row is not None:
                 q_chg = True
-        return forced_tok, d_chg, q_chg
+        return forced_tok, d_chg, q_chg, 1.0
 
     if is_greedy or cand_row is None or q_row is None:
+        slot_surv = 1.0
         if is_vocab_bit_set(mask_np, cur_tok, vocab_size):
             picked = cur_tok
         else:
@@ -237,11 +286,13 @@ def _python_refine_slot(
                     cand_tok = int(cand_row[idx].item())
                     if is_vocab_bit_set(mask_np, cand_tok, vocab_size):
                         picked = cand_tok
+                        slot_surv = 0.5
                         break
             if picked < 0:
                 picked = find_lowest_legal_token(mask_np, vocab_size)
+                slot_surv = 0.0
             if picked < 0:
-                return -1, False, False
+                return -1, False, False, 0.0
             draft_row[pos] = picked
             d_chg = True
 
@@ -249,7 +300,7 @@ def _python_refine_slot(
             _put_unique_at_front(cand_row, q_row, picked)
             if q_row is not None:
                 q_chg = True
-        return picked, d_chg, q_chg
+        return picked, d_chg, q_chg, slot_surv
 
     k_width = int(cand_row.shape[0])
     allowed_flags = [
@@ -261,6 +312,7 @@ def _python_refine_slot(
     z_mass = float(q_legal.sum().item())
 
     if z_mass > 1e-12:
+        slot_surv = min(1.0, z_mass)
         q_cond = q_legal / z_mass
         q_row.copy_(q_cond)
         q_chg = True
@@ -279,14 +331,14 @@ def _python_refine_slot(
             picked = int(cand_row[drawn_idx].item())
             draft_row[pos] = picked
             d_chg = True
-        return picked, d_chg, q_chg
+        return picked, d_chg, q_chg, slot_surv
 
     fallback_tok = find_lowest_legal_token(mask_np, vocab_size)
     if fallback_tok < 0:
-        return -1, False, False
+        return -1, False, False, 0.0
     _put_unique_at_front(cand_row, q_row, fallback_tok)
     draft_row[pos] = fallback_tok
-    return fallback_tok, True, True
+    return fallback_tok, True, True, 0.0
 
 
 def apply_coupled_conditional_resampling(
@@ -298,8 +350,15 @@ def apply_coupled_conditional_resampling(
     greedy_flags: Optional[list[bool]],
     vocab_size: int,
     allow_forced_single: bool = True,
+    bitmask_out: Optional[torch.Tensor] = None,
+    cache_meta_out: Optional[dict[str, Any]] = None,
+    min_survival: Optional[float] = None,
 ) -> Tuple[bool, bool, bool]:
     """Refine drafted positions 1..block_size-1 via Coupled Conditional Resampling.
+
+    When ``bitmask_out`` (``[bs * block_size, vocab_words]``, pre-filled with ``-1``) is
+    provided, every computed bitmask row is cached in-place so verify can reuse them with
+    zero redundant ``fill_vocab_mask`` calls.
 
     Returns ``(draft_changed, cand_changed, q_changed)`` so callers only upload mutated buffers.
     """
@@ -307,30 +366,47 @@ def apply_coupled_conditional_resampling(
     max_sampled_bs = int(os.getenv("SGLANG_SM89_MAX_SAMPLED_GRAMMAR_BS", "0"))
     if max_sampled_bs > 0 and bs > max_sampled_bs and any(not g for g in (greedy_flags or ())):
         return False, False, False
-    vocab_words = (vocab_size + 31) // 32
-    mask_buf = _borrow_bitmask_row(vocab_words)
-    mask_row = mask_buf[0]
-    mask_np = mask_row.numpy()
 
+    eff_min_surv = (
+        float(os.getenv("SGLANG_SM89_GRAMMAR_MIN_SURVIVAL", "0.0"))
+        if min_survival is None
+        else float(min_survival)
+    )
+    vocab_words = (vocab_size + 31) // 32
+    use_cache = bitmask_out is not None
+    if use_cache:
+        mask_buf = None
+        mask_row = None
+        mask_np = None
+    else:
+        mask_buf = _borrow_bitmask_row(vocab_words)
+        mask_row = mask_buf[0]
+        mask_np = mask_row.numpy()
+
+    cpp_refine_surv = _get_cpp_refine_with_survival()
     cpp_refine = _get_cpp_refine()
     use_cpp = (
-        cpp_refine is not None
+        (cpp_refine_surv is not None or cpp_refine is not None)
         and draft_cpu.is_contiguous()
         and (cand_cpu is None or cand_cpu.is_contiguous())
         and (q_cpu is None or q_cpu.is_contiguous())
+        and (not use_cache or bitmask_out.is_contiguous())
     )
     rng_random = _HOST_RNG.random
 
     draft_changed = False
     cand_changed = False
     q_changed = False
+    filled_rows = [0] * bs
+    done_flags = [False] * bs
 
-    if use_cpp:
+    if use_cpp and not use_cache:
         mask_buf.fill_(-1)
 
     for b in range(bs):
         grammar = getattr(reqs[b], "grammar", None)
         if grammar is None or grammar.is_terminated():
+            done_flags[b] = True
             continue
 
         is_greedy = True if (greedy_flags is None or b >= len(greedy_flags)) else greedy_flags[b]
@@ -338,42 +414,62 @@ def apply_coupled_conditional_resampling(
         cand_b = cand_cpu[b] if cand_cpu is not None else None
         q_b = q_cpu[b] if q_cpu is not None else None
         accepted = 0
+        cum_surv = 1.0
+        row_base = b * block_size
         try:
             for pos in range(1, block_size):
                 if grammar.is_terminated():
+                    done_flags[b] = True
                     break
                 slot = pos - 1
                 cand_row = cand_b[slot] if cand_b is not None else None
                 q_row = q_b[slot] if q_b is not None else None
 
-                if use_cpp:
-                    grammar.fill_vocab_mask(mask_buf, 0)
-                    picked, d_c, q_c = cpp_refine(
-                        mask_row,
-                        draft_b,
-                        cand_row,
-                        q_row,
-                        pos,
-                        vocab_size,
-                        is_greedy,
-                        allow_forced_single,
-                        rng_random(),
-                        True,
-                    )
-                    if picked < 0:
-                        break
-                    if d_c:
-                        draft_changed = True
-                    if q_c:
-                        q_changed = True
-                        if cand_row is not None:
-                            cand_changed = True
+                if use_cache:
+                    row_global = row_base + slot
+                    grammar.fill_vocab_mask(bitmask_out, row_global)
+                    filled_rows[b] = slot + 1
+                    cur_mask_row = bitmask_out[row_global]
+                    reset_flag = False
                 else:
-                    mask_buf.fill_(-1)
+                    if not use_cpp:
+                        mask_buf.fill_(-1)
                     grammar.fill_vocab_mask(mask_buf, 0)
-                    _clear_padding_bits(mask_np, vocab_size)
-                    picked, d_c, q_c = _python_refine_slot(
-                        mask_np,
+                    cur_mask_row = mask_row
+                    reset_flag = True
+
+                if use_cpp:
+                    if cpp_refine_surv is not None:
+                        picked, d_c, q_c, slot_surv = cpp_refine_surv(
+                            cur_mask_row,
+                            draft_b,
+                            cand_row,
+                            q_row,
+                            pos,
+                            vocab_size,
+                            is_greedy,
+                            allow_forced_single,
+                            rng_random(),
+                            reset_flag,
+                        )
+                    else:
+                        picked, d_c, q_c = cpp_refine(
+                            cur_mask_row,
+                            draft_b,
+                            cand_row,
+                            q_row,
+                            pos,
+                            vocab_size,
+                            is_greedy,
+                            allow_forced_single,
+                            rng_random(),
+                            reset_flag,
+                        )
+                        slot_surv = 1.0
+                else:
+                    cur_mask_np = cur_mask_row.numpy() if use_cache else mask_np
+                    picked, d_c, q_c, slot_surv = _python_refine_slot(
+                        cur_mask_np,
                         draft_b,
                         cand_row,
                         q_row,
@@ -382,22 +478,126 @@ def apply_coupled_conditional_resampling(
                         is_greedy,
                         allow_forced_single,
                     )
-                    if picked < 0:
-                        break
-                    if d_c:
-                        draft_changed = True
-                    if q_c:
-                        q_changed = True
-                        if cand_row is not None:
-                            cand_changed = True
 
-                grammar.accept_token(picked)
+                if picked < 0:
+                    done_flags[b] = True
+                    break
+                if d_c:
+                    draft_changed = True
+                if q_c:
+                    q_changed = True
+                    if cand_row is not None:
+                        cand_changed = True
+
+                try:
+                    grammar.accept_token(picked)
+                except ValueError:
+                    # Guard against mask/matcher desync cleanly (matches upstream traverse_tree).
+                    if use_cache and 0 <= picked < vocab_size:
+                        cur_mask_row[picked >> 5] &= ~(1 << (picked & 31))
+                    done_flags[b] = True
+                    break
                 accepted += 1
+
+                if pos == block_size - 1:
+                    if grammar.is_terminated():
+                        done_flags[b] = True
+                elif eff_min_surv > 0.0:
+                    cum_surv *= slot_surv
+                    if cum_surv < eff_min_surv:
+                        break
         finally:
             if accepted > 0:
                 grammar.rollback(accepted)
 
+    if cache_meta_out is not None:
+        cache_meta_out["filled_rows"] = filled_rows
+        cache_meta_out["done"] = done_flags
+
     return draft_changed, cand_changed, q_changed
+
+
+def complete_cached_verify_bitmask(
+    reqs: list[Any],
+    tree: Any,
+    vocab_size: int,
+) -> Optional[Tuple[Optional[torch.Tensor], Optional[Any], bool]]:
+    """Reuse Step-B cached bitmasks and fill only uncomputed tail rows (overlapped with GPU).
+
+    Returns ``None`` when no matching cache entry exists (caller falls back to
+    ``su.generate_token_bitmask``), or ``(vocab_mask_cpu, grammar_handle, is_pinned)``.
+    """
+    cache = _STEP_TLS.bitmask_cache
+    if cache is None:
+        return None
+    _STEP_TLS.bitmask_cache = None
+
+    bs = len(reqs)
+    if (
+        cache["tree_id"] != id(tree)
+        or cache["bs"] != bs
+        or cache["vocab_size"] != vocab_size
+        or cache["req_ids"] != tuple(id(r) for r in reqs)
+    ):
+        return None
+
+    bitmask_2d: torch.Tensor = cache["bitmask_2d"]
+    draft_cpu: torch.Tensor = cache["draft_cpu"]
+    filled_rows: list[int] = cache["filled_rows"]
+    done_flags: list[bool] = cache["done"]
+    block_size: int = cache["block_size"]
+    is_pinned: bool = bool(cache["is_pinned"])
+
+    grammar_handle = None
+    for b, req in enumerate(reqs):
+        grammar = getattr(req, "grammar", None)
+        if grammar is None:
+            continue
+        grammar_handle = grammar
+        if done_flags[b]:
+            continue
+
+        row_slice = bitmask_2d[b * block_size : (b + 1) * block_size]
+        draft_b = draft_cpu[b]
+        start_curr = filled_rows[b]
+        accepted = 0
+        try:
+            if start_curr == 0:
+                if grammar.is_terminated():
+                    continue
+                grammar.fill_vocab_mask(row_slice, 0)
+                start_curr = 1
+
+            if start_curr < block_size:
+                first_tok = int(draft_b[start_curr].item())
+                if not is_vocab_bit_set(row_slice[start_curr - 1].numpy(), first_tok, vocab_size):
+                    continue
+                for p in range(1, start_curr):
+                    grammar.accept_token(int(draft_b[p].item()))
+                    accepted += 1
+                for curr in range(start_curr, block_size):
+                    tok = int(draft_b[curr].item())
+                    if curr > start_curr and not is_vocab_bit_set(
+                        row_slice[curr - 1].numpy(), tok, vocab_size
+                    ):
+                        break
+                    try:
+                        grammar.accept_token(tok)
+                    except ValueError:
+                        if 0 <= tok < vocab_size:
+                            row_slice[curr - 1, tok >> 5] &= ~(1 << (tok & 31))
+                        break
+                    accepted += 1
+                    if grammar.is_terminated():
+                        break
+                    grammar.fill_vocab_mask(row_slice, curr)
+        finally:
+            if accepted > 0:
+                grammar.rollback(accepted)
+
+    if grammar_handle is None:
+        return None, None, False
+    return bitmask_2d, grammar_handle, is_pinned
 
 
 def _ensure_draft_runner_forward_hook(worker: Any) -> None:
@@ -465,17 +665,33 @@ def around_dflash_forward_batch_generation(original_fn, worker, *args, **kwargs)
     grammar_barrier = kwargs.get("grammar_barrier", None)
     _ensure_draft_runner_forward_hook(worker)
 
-    saved_state = (_STEP_TLS.eager_cand_ids, _STEP_TLS.draft_ran_graph)
+    saved_state = (
+        _STEP_TLS.eager_cand_ids,
+        _STEP_TLS.draft_ran_graph,
+        _STEP_TLS.bitmask_cache,
+    )
     _STEP_TLS.eager_cand_ids = None
     _STEP_TLS.draft_ran_graph = None
+    _STEP_TLS.bitmask_cache = None
     ctx_stack = _STEP_TLS.stack
     ctx_stack.append((worker, batch, grammar_barrier))
     try:
         out = original_fn(worker, *args, **kwargs)
     finally:
         ctx_stack.pop()
-        _STEP_TLS.eager_cand_ids, _STEP_TLS.draft_ran_graph = saved_state
+        (
+            _STEP_TLS.eager_cand_ids,
+            _STEP_TLS.draft_ran_graph,
+            _STEP_TLS.bitmask_cache,
+        ) = saved_state
     return out
+
+
+def _batch_has_active_grammar(batch: Any) -> bool:
+    if getattr(batch, "has_grammar", False):
+        return True
+    facts = getattr(getattr(batch, "sampling_info", None), "facts", None)
+    return bool(getattr(facts, "grammar", False))
 
 
 def _extract_active_grammar_context(
@@ -484,7 +700,7 @@ def _extract_active_grammar_context(
     if not _STEP_TLS.stack:
         return None
     worker, batch, grammar_barrier = _STEP_TLS.stack[-1]
-    if not getattr(batch, "has_grammar", False):
+    if not _batch_has_active_grammar(batch):
         return None
     if grammar_barrier is not None:
         grammar_barrier()
@@ -504,6 +720,7 @@ def _extract_active_grammar_context(
 
 def around_grammar_tree_from_linear_chain(original_fn, cls, verify_ids_2d: torch.Tensor):
     """Refine drafted tokens & proposal distributions using coalesced pinned D2H + C++ kernel."""
+    _STEP_TLS.bitmask_cache = None
     ctx = _extract_active_grammar_context(verify_ids_2d)
     if ctx is None:
         return original_fn(cls, verify_ids_2d)
@@ -532,10 +749,12 @@ def around_grammar_tree_from_linear_chain(original_fn, cls, verify_ids_2d: torch
             cand_gpu = sampler.candidate_out[:bs]
 
     use_sampled = selector_sample is not None and q_gpu is not None
-    vocab_size = int(worker.target_worker.model_runner.model_config.vocab_size)
-    greedy_flags = resolve_batch_greedy_flags(
-        getattr(batch, "sampling_info", None), bs, reqs=reqs
+    sampling_info = getattr(batch, "sampling_info", None)
+    vocab_size = int(
+        getattr(sampling_info, "vocab_size", 0)
+        or worker.target_worker.model_runner.model_config.vocab_size
     )
+    greedy_flags = resolve_batch_greedy_flags(sampling_info, bs, reqs=reqs)
     max_sampled_bs = int(os.getenv("SGLANG_SM89_MAX_SAMPLED_GRAMMAR_BS", "0"))
     if max_sampled_bs > 0 and bs > max_sampled_bs and (
         any(not g for g in greedy_flags) or selector_sample is not None
@@ -543,11 +762,12 @@ def around_grammar_tree_from_linear_chain(original_fn, cls, verify_ids_2d: torch
         return original_fn(cls, verify_ids_2d)
     allow_forced = os.getenv("SGLANG_SM89_JUMP_FORWARD", "1").strip() != "0"
 
+    block_size = int(verify_ids_2d.shape[1])
     if verify_ids_2d.is_cuda:
         if _STEP_TLS.h2d_event is not None and not _STEP_TLS.h2d_event.query():
             _STEP_TLS.h2d_event.synchronize()
         draft_cpu = _borrow_pinned_buf(
-            "draft_pin", (bs, int(verify_ids_2d.shape[1])), verify_ids_2d.dtype, pin=True
+            "draft_pin", (bs, block_size), verify_ids_2d.dtype, pin=True
         )
         draft_cpu.copy_(verify_ids_2d[:bs], non_blocking=True)
 
@@ -573,6 +793,16 @@ def around_grammar_tree_from_linear_chain(original_fn, cls, verify_ids_2d: torch
         cand_cpu = cand_gpu[:bs].detach().to("cpu").clone() if cand_gpu is not None else None
         q_cpu = q_gpu[:bs].detach().to("cpu").clone() if use_sampled else None
 
+    cache_enabled = os.getenv("SGLANG_SM89_BITMASK_CACHE", "1").strip() != "0"
+    vocab_words = (vocab_size + 31) // 32
+    bitmask_2d: Optional[torch.Tensor] = None
+    cache_meta: dict[str, Any] = {}
+    is_pinned_cache = False
+    if cache_enabled:
+        is_pinned_cache = bool(verify_ids_2d.is_cuda)
+        bitmask_2d = _borrow_bitmask_cache(bs * block_size, vocab_words, pin=is_pinned_cache)
+        bitmask_2d.fill_(-1)
+
     draft_changed, cand_changed, q_changed = apply_coupled_conditional_resampling(
         reqs=reqs[:bs],
         draft_cpu=draft_cpu,
@@ -581,7 +811,61 @@ def around_grammar_tree_from_linear_chain(original_fn, cls, verify_ids_2d: torch
         greedy_flags=greedy_flags,
         vocab_size=vocab_size,
         allow_forced_single=allow_forced,
+        bitmask_out=bitmask_2d,
+        cache_meta_out=cache_meta if cache_enabled else None,
     )
+
+    # Optional O(1) SAM tail grafting (opt-in via SGLANG_SM89_SAM_GRAFT=1)
+    if os.getenv("SGLANG_SM89_SAM_GRAFT", "0").strip().lower() not in ("0", "false", "no", "off", ""):
+        from .sam_drafter import SAMPromptCache, graft_sam_tail_drafts
+
+        sam_cache = _STEP_TLS.sam_cache
+        if sam_cache is None:
+            sam_cache = SAMPromptCache()
+            _STEP_TLS.sam_cache = sam_cache
+        mask_rows_per_req = None
+        if bitmask_2d is not None and "filled_rows" in cache_meta:
+            filled_r = cache_meta["filled_rows"]
+            mask_rows_per_req = [
+                [
+                    bitmask_2d[b * block_size + s].numpy() if s < filled_r[b] else None
+                    for s in range(block_size - 1)
+                ]
+                for b in range(bs)
+            ]
+        draft_before_sam = draft_cpu.clone() if bitmask_2d is not None else None
+        sam_tau = float(os.getenv("SGLANG_SM89_SAM_TAU", "0.35"))
+        sam_min_match = int(os.getenv("SGLANG_SM89_SAM_MIN_MATCH", "2"))
+        if graft_sam_tail_drafts(
+            reqs=reqs[:bs],
+            draft_cpu=draft_cpu,
+            cand_cpu=cand_cpu,
+            q_cpu=q_cpu,
+            sam_cache=sam_cache,
+            vocab_size=vocab_size,
+            tau=sam_tau,
+            min_match=sam_min_match,
+            mask_rows_per_req=mask_rows_per_req,
+        ):
+            draft_changed = True
+            if cand_cpu is not None and q_cpu is not None:
+                cand_changed = True
+                q_changed = True
+            if bitmask_2d is not None and draft_before_sam is not None:
+                filled_r = cache_meta["filled_rows"]
+                done_f = cache_meta["done"]
+                for b in range(bs):
+                    diff_pos = None
+                    for pos in range(1, block_size):
+                        if int(draft_cpu[b, pos].item()) != int(draft_before_sam[b, pos].item()):
+                            diff_pos = pos
+                            break
+                    if diff_pos is not None:
+                        bitmask_2d[b * block_size + diff_pos : (b + 1) * block_size].fill_(-1)
+                        filled_r[b] = min(filled_r[b], diff_pos)
+                        done_f[b] = False
+        if len(sam_cache._entries) > max(64, bs * 4):
+            sam_cache.evict_missing(getattr(r, "rid", i) for i, r in enumerate(reqs[:bs]))
 
     uploaded = False
     if draft_changed:
@@ -601,7 +885,36 @@ def around_grammar_tree_from_linear_chain(original_fn, cls, verify_ids_2d: torch
             _STEP_TLS.h2d_event = ev
         ev.record(torch.cuda.current_stream(verify_ids_2d.device))
 
-    return original_fn(cls, verify_ids_2d)
+    draft_snapshot = draft_cpu.clone() if verify_ids_2d.is_cuda else draft_cpu
+    from_host = getattr(cls, "from_host", None)
+    if callable(from_host) and bs == int(verify_ids_2d.shape[0]):
+        topo_key = (bs, block_size)
+        topo = _STEP_TLS.chain_topo_cache.get(topo_key)
+        if topo is None:
+            nt = torch.full((bs, block_size), -1, dtype=torch.int64)
+            if block_size > 1:
+                nt[:, :-1] = torch.arange(1, block_size, dtype=torch.int64)
+            ns = torch.full((bs, block_size), -1, dtype=torch.int64)
+            topo = (nt, ns)
+            _STEP_TLS.chain_topo_cache[topo_key] = topo
+        tree_obj = from_host(topo[0], topo[1], draft_snapshot)
+    else:
+        tree_obj = original_fn(cls, verify_ids_2d)
+
+    if bitmask_2d is not None and "filled_rows" in cache_meta:
+        _STEP_TLS.bitmask_cache = {
+            "tree_id": id(tree_obj),
+            "bs": bs,
+            "block_size": block_size,
+            "vocab_size": vocab_size,
+            "req_ids": tuple(id(r) for r in reqs[:bs]),
+            "bitmask_2d": bitmask_2d,
+            "draft_cpu": draft_snapshot,
+            "filled_rows": cache_meta["filled_rows"],
+            "done": cache_meta["done"],
+            "is_pinned": is_pinned_cache,
+        }
+    return tree_obj
 
 
 def register_hooks(

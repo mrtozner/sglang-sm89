@@ -1,0 +1,77 @@
+# Run one service at a time on a single GPU. See docs/ADA_AGENTIC_BENCHMARK.md.
+x-models: &models
+  - ${ADA_TARGET_MODEL_DIR:?Set ADA_TARGET_MODEL_DIR to the pinned target snapshot}:/models/target:ro
+  - ${ADA_DRAFT_MODEL_DIR:?Set ADA_DRAFT_MODEL_DIR to the pinned draft snapshot}:/models/draft:ro
+
+x-gpu: &gpu
+  ipc: host
+  ports:
+    - '127.0.0.1:31000:31000'
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            device_ids: ['0']
+            capabilities: [gpu]
+
+x-sglang: &sglang
+  <<: *gpu
+  entrypoint: [python3, -m, sglang.launch_server]
+  volumes: *models
+  command:
+    - --host=0.0.0.0
+    - --port=31000
+    - --served-model-name=qwen3.8-27b-fp8
+    - --model-path=/models/target
+    - --quantization=fp8
+    - --kv-cache-dtype=fp8_e4m3
+    - --context-length=8192
+    - --max-running-requests=8
+    - --cuda-graph-max-bs-decode=8
+    - --mem-fraction-static=0.90
+    - --schedule-policy=lpm
+    - --attention-backend=flashinfer
+    - --disable-prefill-cuda-graph
+    - --grammar-backend=xgrammar
+    - --linear-attn-backend=triton
+    - --mamba-ssm-dtype=bfloat16
+    - --max-mamba-cache-size=40
+    - --speculative-algorithm=DFLASH
+    - --speculative-draft-model-path=/models/draft
+    - --speculative-draft-model-quantization=unquant
+    - --speculative-num-draft-tokens=8
+    - --enable-cache-report
+    - --enable-metrics
+
+services:
+  sglang-stock:
+    <<: *sglang
+    image: lmsysorg/sglang@sha256:3ce6da3e5ea0fee2dac6a23b528cb294fedd31ca74a55a4511f709c5e01e8652
+  sglang-sm89:
+    <<: *sglang
+    image: ${ADA_OVERLAY_IMAGE:-sglang-sm89:agentic-bench}
+    entrypoint: [python3, -m, sglang.launch_server, --enable-linear-replayssm-spec, --linear-replayssm-cache-len=16]
+    volumes:
+      - ${ADA_TARGET_MODEL_DIR:?Set ADA_TARGET_MODEL_DIR to the pinned target snapshot}:/models/target:ro
+      - ${ADA_DRAFT_MODEL_DIR:?Set ADA_DRAFT_MODEL_DIR to the pinned draft snapshot}:/models/draft:ro
+      - ${ADA_FP8_CONFIG_DIR:?Set ADA_FP8_CONFIG_DIR to the tuned FP8 schedule directory}:/root/.cache/sglang-sm89/fp8_configs:ro
+  vllm:
+    <<: *gpu
+    image: vllm/vllm-openai:v0.34.0@sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484
+    volumes: *models
+    command:
+      - --host=0.0.0.0
+      - --port=31000
+      - --served-model-name=qwen3.8-27b-fp8
+      - --model=/models/target
+      - --quantization=fp8
+      - --kv-cache-dtype=fp8_e4m3
+      - --mamba-ssm-cache-dtype=bfloat16
+      - --max-model-len=8192
+      - --max-num-seqs=8
+      - --gpu-memory-utilization=0.90
+      - --enable-prefix-caching
+      - --generation-config=vllm
+      - '--structured-outputs-config={"backend":"xgrammar"}'
+      - '--speculative-config={"method":"dflash","model":"/models/draft","num_speculative_tokens":7}'

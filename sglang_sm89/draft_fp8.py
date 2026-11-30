@@ -226,14 +226,28 @@ def after_dflash_worker_init(
         torch.cuda.empty_cache()
 
 
+_RADIX_TOPK_FN: Any = None
+
+
+def _get_radix_topk():
+    global _RADIX_TOPK_FN
+    if _RADIX_TOPK_FN is not None:
+        return _RADIX_TOPK_FN
+    try:
+        from sglang.kernels.ops.sampling.topk import radix_topk as _fn
+    except ImportError:
+        from sglang.srt.models.dflash import _radix_topk as _fn
+    _RADIX_TOPK_FN = _fn
+    return _fn
+
+
 def around_compute_candidates(original_fn: Any, draft_model: Any, hidden: torch.Tensor):
     """Route DFlash2DraftModel.compute_candidates through DraftHeadFP8 when attached."""
     head_fp8: Optional[DraftHeadFP8] = getattr(draft_model, "_sm89_draft_head_fp8", None)
     if head_fp8 is None:
         return original_fn(draft_model, hidden)
 
-    from sglang.srt.models.dflash import _radix_topk
-
+    radix_topk_fn = _get_radix_topk()
     logits = head_fp8.project(hidden)
-    vals, ids = _radix_topk(logits, draft_model.candidate_selector.top_k)
+    vals, ids = radix_topk_fn(logits, draft_model.candidate_selector.top_k)
     return ids.long(), draft_model._transform_unary_logits(vals)

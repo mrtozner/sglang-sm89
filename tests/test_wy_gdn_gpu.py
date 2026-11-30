@@ -303,9 +303,9 @@ def test_cpu_fallback_and_guard_logic() -> None:
     assert "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend._replayssm_target_verify" in targets
     assert "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode.gdn_replayssm_spec_decode" in targets
 
-    # Verify SGLANG_SM89_WY_GDN_MAX_BF16_TOKENS (default 32) threshold routing logic
+    # Verify SGLANG_SM89_WY_GDN_MAX_BF16_TOKENS (default 96) threshold routing logic
     big_inputs = _make_replay_inputs(
-        B=8, spec_lens=[8] * 8, H=4, HV=8, L=64, ckpt_dtype=torch.bfloat16, device=torch.device("cpu")
+        B=16, spec_lens=[8] * 16, H=4, HV=8, L=64, ckpt_dtype=torch.bfloat16, device=torch.device("cpu")
     )
     assert not _can_use_wy_gdn_fast_path(
         **{k: v for k, v in big_inputs.items() if k != "scale"},
@@ -529,7 +529,7 @@ def test_wy_gdn_cudagraph_replay_and_latency() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
 def test_wy_gdn_bf16_crossover_upstream_fallback() -> None:
-    """Verify B=8 SL=8 (64 tokens > 32) BF16 crossover cleanly delegates to upstream without TypeError."""
+    """Verify B=16 SL=8 (128 tokens > 96) BF16 crossover cleanly delegates to upstream without TypeError."""
     from sglang_sm89.wy_gdn_verify import _resolve_upstream_gdn_replayssm
 
     _, upstream_fn = _resolve_upstream_gdn_replayssm()
@@ -538,15 +538,15 @@ def test_wy_gdn_bf16_crossover_upstream_fallback() -> None:
 
     device = torch.device("cuda")
     inputs = _make_replay_inputs(
-        B=8,
-        spec_lens=[8] * 8,
+        B=16,
+        spec_lens=[8] * 16,
         H=16,
         HV=48,
         L=64,
         ckpt_dtype=torch.bfloat16,
-        write_pos_vals=[0, 3, 6, 9, 12, 15, 18, 21],
-        cache_base_vals=[0, 58, 50, 40, 30, 20, 10, 0],
-        flush_vals=[0] * 8,
+        write_pos_vals=[0, 3, 6, 9, 12, 15, 18, 21] * 2,
+        cache_base_vals=[0, 58, 50, 40, 30, 20, 10, 0] * 2,
+        flush_vals=[0] * 16,
         device=device,
         seed=777,
     )

@@ -6,6 +6,7 @@ import argparse
 import functools
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -16,7 +17,19 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 logger = logging.getLogger(__name__)
 
 BLOCK_M_BUCKETS: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
+DENSE_M_BUCKETS: Tuple[int, ...] = (
+    1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024, 2048, 4096
+)
 MAX_ADA_SMEM_BYTES = 100 * 1024  # 100 KiB configurable SMEM cap per CTA on sm_89
+MIN_ROTATED_L2_MIB = 384  # >= 384 MiB rotating weight pool to defeat Ada 72 MiB L2 cache
+STOCK_DEFAULT_CONFIG: Dict[str, int] = {
+    "BLOCK_SIZE_M": 64,
+    "BLOCK_SIZE_N": 128,
+    "BLOCK_SIZE_K": 128,
+    "GROUP_SIZE_M": 32,
+    "num_warps": 4,
+    "num_stages": 3,
+}
 
 
 @dataclass(frozen=True)
@@ -248,6 +261,19 @@ def _resolve_block_fp8_matmul():
     return None, None
 
 
+def compute_rotated_pool_slots(
+    n: int,
+    k: int,
+    *,
+    min_l2_pool_mib: int = MIN_ROTATED_L2_MIB,
+    max_slots: int = 16,
+) -> int:
+    """Compute rotating FP8 weight slot count >= min_l2_pool_mib to evict Ada L2 cache."""
+    weight_bytes = max(1, int(n) * int(k))
+    target_bytes = max(1, int(min_l2_pool_mib)) * 1024 * 1024
+    return max(2, min(int(max_slots), math.ceil(target_bytes / weight_bytes)))
+
+
 def autotune_shape_on_gpu(
     n: int,
     k: int,
@@ -255,8 +281,11 @@ def autotune_shape_on_gpu(
     warmup_ms: int = 10,
     rep_ms: int = 40,
     allow_fallback: bool = False,
-) -> Tuple[Dict[str, Dict[str, int]], Dict[str, int]]:
-    """Benchmark Block-FP8 [128, 128] Triton schedules on the active CUDA GPU."""
+    m_buckets: Sequence[int] = DENSE_M_BUCKETS,
+    min_l2_pool_mib: int = MIN_ROTATED_L2_MIB,
+    min_speedup_over_stock: float = 1.02,
+) -> Tuple[Dict[str, Dict[str, int]], Dict[str, Any]]:
+    """Benchmark Block-FP8 [128, 128] Triton schedules with rotated-L2 eviction on sm_89."""
     import inspect
     import torch
     import triton.testing
@@ -273,10 +302,15 @@ def autotune_shape_on_gpu(
     device = torch.device("cuda", 0)
     k_blocks = k // 128
     n_blocks = n // 128
-    b_w = (torch.randn((n, k), device=device, dtype=torch.bfloat16) * 0.1).to(
-        torch.float8_e4m3fn
-    )
-    bs_scale = torch.ones((n_blocks, k_blocks), device=device, dtype=torch.float32)
+    num_slots = compute_rotated_pool_slots(n, k, min_l2_pool_mib=min_l2_pool_mib)
+    b_pool = [
+        (torch.randn((n, k), device=device, dtype=torch.bfloat16) * 0.1).to(torch.float8_e4m3fn)
+        for _ in range(num_slots)
+    ]
+    bs_pool = [
+        torch.ones((n_blocks, k_blocks), device=device, dtype=torch.float32)
+        for _ in range(num_slots)
+    ]
 
     loader_attr = None
     orig_loader = None
@@ -294,86 +328,87 @@ def autotune_shape_on_gpu(
             f"Cannot inject candidate schedules into {mod.__name__}.{matmul_fn.__name__}"
         )
 
+    def _call_with_cfg(a_t, as_t, b_t, bs_t, cfg_dict):
+        if loader_attr is not None:
+            fake_cfg = {int(a_t.shape[0]): cfg_dict}
+            setattr(mod, loader_attr, lambda *_a, _fc=fake_cfg, **_kw: _fc)
+            cache_clear = getattr(orig_loader, "cache_clear", None)
+            if callable(cache_clear):
+                cache_clear()
+        if accepts_config:
+            return matmul_fn(
+                a_t, b_t, as_t, bs_t, [128, 128], output_dtype=torch.bfloat16, config=cfg_dict
+            )
+        return matmul_fn(a_t, b_t, as_t, bs_t, [128, 128], output_dtype=torch.bfloat16)
+
+    def _bench_rotated(a_t, as_t, cfg_dict) -> Tuple[float, torch.Tensor]:
+        slot_box = [0]
+
+        def _run():
+            idx = slot_box[0]
+            slot_box[0] = (idx + 1) % num_slots
+            return _call_with_cfg(a_t, as_t, b_pool[idx], bs_pool[idx], cfg_dict)
+
+        ref_out = _call_with_cfg(a_t, as_t, b_pool[0], bs_pool[0], cfg_dict)
+        torch.cuda.synchronize(device)
+        elapsed_ms = float(triton.testing.do_bench(_run, warmup=warmup_ms, rep=rep_ms))
+        return elapsed_ms, ref_out
+
     best_schedule: Dict[str, Dict[str, int]] = {}
     tuned_buckets = 0
+    stock_anchored_buckets = 0
     fallback_buckets = 0
 
-    for m_val in BLOCK_M_BUCKETS:
-        a = (torch.randn((m_val, k), device=device, dtype=torch.bfloat16) * 0.1).to(
-            torch.float8_e4m3fn
-        )
-        as_scale = torch.ones((m_val, k_blocks), device=device, dtype=torch.float32)
+    try:
+        for m_val in m_buckets:
+            a = (torch.randn((m_val, k), device=device, dtype=torch.bfloat16) * 0.1).to(
+                torch.float8_e4m3fn
+            )
+            as_scale = torch.ones((m_val, k_blocks), device=device, dtype=torch.float32)
 
-        best_ms = float("inf")
-        best_cand: Optional[ScheduleCandidate] = None
-        last_exc: Optional[Exception] = None
+            stock_ms, stock_out = _bench_rotated(a, as_scale, STOCK_DEFAULT_CONFIG)
+            best_ms = stock_ms
+            best_cfg: Optional[Dict[str, int]] = None
+            last_exc: Optional[Exception] = None
 
-        for cand in enumerate_sm89_candidates(m_val):
-            cand_dict = cand.to_dict()
-            if loader_attr is not None:
-                fake_cfg = {m_val: cand_dict}
-                setattr(mod, loader_attr, lambda *_a, _fc=fake_cfg, **_kw: _fc)
-                cache_clear = getattr(orig_loader, "cache_clear", None)
-                if callable(cache_clear):
-                    cache_clear()
-            try:
-                def _run():
-                    if accepts_config:
-                        matmul_fn(
-                            a,
-                            b_w,
-                            as_scale,
-                            bs_scale,
-                            [128, 128],
-                            output_dtype=torch.bfloat16,
-                            config=cand_dict,
-                        )
-                    else:
-                        matmul_fn(
-                            a,
-                            b_w,
-                            as_scale,
-                            bs_scale,
-                            [128, 128],
-                            output_dtype=torch.bfloat16,
-                        )
+            for cand in enumerate_sm89_candidates(m_val):
+                cand_dict = cand.to_dict()
+                try:
+                    elapsed_ms, cand_out = _bench_rotated(a, as_scale, cand_dict)
+                    if elapsed_ms < best_ms:
+                        torch.testing.assert_close(cand_out, stock_out, rtol=2e-2, atol=1e-1)
+                        best_ms = elapsed_ms
+                        best_cfg = cand_dict
+                except Exception as exc:
+                    last_exc = exc
+                    continue
 
-                # Correctness/compilation smoke before timing
-                _run()
-                torch.cuda.synchronize(device)
-                elapsed_ms = float(
-                    triton.testing.do_bench(_run, warmup=warmup_ms, rep=rep_ms)
-                )
-                if elapsed_ms < best_ms:
-                    best_ms = elapsed_ms
-                    best_cand = cand
-            except Exception as exc:
-                last_exc = exc
-                continue
+            if best_cfg is not None and (stock_ms / max(best_ms, 1e-9)) >= min_speedup_over_stock:
+                tuned_buckets += 1
+                best_schedule[str(m_val)] = best_cfg
+            else:
+                stock_anchored_buckets += 1
+                best_schedule[str(m_val)] = dict(STOCK_DEFAULT_CONFIG)
 
-        if best_cand is None:
-            if not allow_fallback:
-                raise RuntimeError(
-                    f"No candidate succeeded for shape ({n}, {k}) M={m_val}: {last_exc}"
-                )
-            fallback_buckets += 1
-            best_schedule[str(m_val)] = synthesize_analytical_sm89_schedule(n, k)[str(m_val)]
-        else:
-            tuned_buckets += 1
-            best_schedule[str(m_val)] = best_cand.to_dict()
+            del a, as_scale, stock_out
+    finally:
+        if loader_attr is not None and orig_loader is not None:
+            setattr(mod, loader_attr, orig_loader)
+            cache_clear = getattr(orig_loader, "cache_clear", None)
+            if callable(cache_clear):
+                cache_clear()
+        del b_pool, bs_pool
 
-        del a, as_scale
+    if tuned_buckets == 0 and stock_anchored_buckets == 0:
+        raise RuntimeError(f"Live GPU autotuning produced 0 buckets for ({n}, {k})")
 
-    if loader_attr is not None and orig_loader is not None:
-        setattr(mod, loader_attr, orig_loader)
-        cache_clear = getattr(orig_loader, "cache_clear", None)
-        if callable(cache_clear):
-            cache_clear()
-
-    if tuned_buckets == 0:
-        raise RuntimeError(f"Live GPU autotuning produced 0 tuned buckets for ({n}, {k})")
-
-    stats = {"tuned_buckets": tuned_buckets, "fallback_buckets": fallback_buckets}
+    stats = {
+        "tuned_buckets": tuned_buckets,
+        "stock_anchored_buckets": stock_anchored_buckets,
+        "fallback_buckets": fallback_buckets,
+        "rotated_slots": num_slots,
+        "rotated_pool_mib": round((num_slots * n * k) / (1024 * 1024), 1),
+    }
     return best_schedule, stats
 
 
@@ -538,8 +573,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         out_path.write_text(json.dumps(schedule, indent=4) + "\n", encoding="utf-8")
         print(
-            f"[tuned] {out_path} (tuned_buckets={stats['tuned_buckets']}/{len(BLOCK_M_BUCKETS)}, "
-            f"fallback_buckets={stats['fallback_buckets']})"
+            f"[tuned] {out_path} (tuned_buckets={stats['tuned_buckets']}/{len(DENSE_M_BUCKETS)}, "
+            f"stock_anchored={stats.get('stock_anchored_buckets', 0)}, "
+            f"rotated_pool={stats.get('rotated_pool_mib', 0)} MiB)"
         )
 
     linked = ensure_sm89_fp8_configs_installed(cache_dir=cache_dir, device_name=dev_name, force=True)

@@ -1,0 +1,175 @@
+{
+  "gpu": "NVIDIA GeForce RTX 4090 D",
+  "torch": "2.14.1+cu130",
+  "cuda": "13.0",
+  "max_torch_memory_allocated_bytes": 5104188928,
+  "passed": true,
+  "gates": [
+    {
+      "gate": "gate2_unified64_sparse_vocab_proj",
+      "passed": true,
+      "n_main": 248320,
+      "tail_parity": [
+        {
+          "n": 2051,
+          "m": 1,
+          "bf16_exact": true,
+          "fp8_exact": true,
+          "bad_late_rows": 0,
+          "bf16_timing": {
+            "median_us": 12.288,
+            "p95_us": 27.648,
+            "min_us": 11.264
+          },
+          "fp8_timing": {
+            "median_us": 8.192,
+            "p95_us": 9.216,
+            "min_us": 8.192
+          },
+          "correct": true
+        },
+        {
+          "n": 2051,
+          "m": 8,
+          "bf16_exact": true,
+          "fp8_exact": true,
+          "bad_late_rows": 0,
+          "bf16_timing": {
+            "median_us": 37.888,
+            "p95_us": 37.888,
+            "min_us": 31.744
+          },
+          "fp8_timing": {
+            "median_us": 26.624,
+            "p95_us": 28.672,
+            "min_us": 19.456
+          },
+          "correct": true
+        },
+        {
+          "n": 2051,
+          "m": 64,
+          "bf16_exact": true,
+          "fp8_exact": true,
+          "bad_late_rows": 0,
+          "bf16_timing": {
+            "median_us": 108.544,
+            "p95_us": 108.544,
+            "min_us": 102.4
+          },
+          "fp8_timing": {
+            "median_us": 66.56,
+            "p95_us": 67.584,
+            "min_us": 61.44
+          },
+          "correct": true
+        },
+        {
+          "n": 2051,
+          "m": 256,
+          "bf16_exact": true,
+          "fp8_exact": true,
+          "bad_late_rows": 0,
+          "bf16_timing": {
+            "median_us": 424.96,
+            "p95_us": 424.96,
+            "min_us": 423.936
+          },
+          "fp8_timing": {
+            "median_us": 257.024,
+            "p95_us": 257.024,
+            "min_us": 256.0
+          },
+          "correct": true
+        },
+        {
+          "n": 2051,
+          "m": 257,
+          "bf16_exact": true,
+          "fp8_exact": true,
+          "bad_late_rows": 0,
+          "bf16_timing": {
+            "median_us": 454.656,
+            "p95_us": 455.68,
+            "min_us": 453.632
+          },
+          "fp8_timing": {
+            "median_us": 276.48,
+            "p95_us": 277.504,
+            "min_us": 275.456
+          },
+          "correct": true
+        },
+        {
+          "n": 2051,
+          "m": 289,
+          "bf16_exact": true,
+          "fp8_exact": true,
+          "bad_late_rows": 0,
+          "bf16_timing": {
+            "median_us": 458.752,
+            "p95_us": 459.776,
+            "min_us": 457.728
+          },
+          "fp8_timing": {
+            "median_us": 280.576,
+            "p95_us": 281.6,
+            "min_us": 279.552
+          },
+          "correct": true
+        }
+      ],
+      "mixed_64_unified_ok": true,
+      "mixed_64_max_diff": 0.00195,
+      "dispatch_cpp_numpy_agree": true,
+      "cpp_dispatch_timing": {
+        "median_us": 76.662,
+        "p95_us": 78.128,
+        "min_us": 75.496
+      },
+      "cudagraph_ok": true,
+      "cudagraph_max_diff": 0.00391,
+      "cold_dram_bench": [
+        {
+          "case": "sparse_r1",
+          "m": 1,
+          "n": 248320,
+          "dense_bf16_us": 2619.392,
+          "dense_bf16_plus_fp32_copy_us": 2620.416,
+          "dense_direct_fp32_us": 2622.464,
+          "dense_direct_fp32_vs_copy_speedup": 0.999,
+          "sparse_bf16_us": 37.888,
+          "sparse_direct_fp32_us": 38.912,
+          "speedup": 69.14,
+          "direct_fp32_vs_dense_copy_speedup": 67.34
+        },
+        {
+          "case": "sparse_r8",
+          "m": 8,
+          "n": 248320,
+          "dense_bf16_us": 2698.24,
+          "dense_bf16_plus_fp32_copy_us": 2703.36,
+          "dense_direct_fp32_us": 2722.816,
+          "dense_direct_fp32_vs_copy_speedup": 0.993,
+          "sparse_bf16_us": 171.008,
+          "sparse_direct_fp32_us": 172.032,
+          "speedup": 15.78,
+          "direct_fp32_vs_dense_copy_speedup": 15.71
+        },
+        {
+          "case": "mixed_56struct_8str_r64",
+          "m": 64,
+          "n": 248320,
+          "dense_bf16_us": 3088.384,
+          "dense_bf16_plus_fp32_copy_us": 3147.776,
+          "dense_direct_fp32_us": 3238.912,
+          "dense_direct_fp32_vs_copy_speedup": 0.972,
+          "sparse_bf16_us": 429.056,
+          "sparse_direct_fp32_us": 474.112,
+          "speedup": 7.2,
+          "direct_fp32_vs_dense_copy_speedup": 6.64
+        }
+      ]
+    }
+  ]
+}

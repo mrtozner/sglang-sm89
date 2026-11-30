@@ -29,13 +29,13 @@ _GDN_SPEC_MODULES = (
 
 
 def _max_bf16_tokens() -> int:
-    # Default 32: routes c=1..4 (<=32 tokens) through wy_gdn_sm89 (1.04x-1.65x faster)
-    # and routes BF16 c=8 (>32 tokens) through Triton to guarantee >=1.00x everywhere.
-    raw = os.getenv("SGLANG_SM89_WY_GDN_MAX_BF16_TOKENS", "32").strip()
+    # Default 96: 13.7 KiB smem + 100 KiB carveout achieves 7 CTAs/SM (1 wave at B=8),
+    # beating Triton by 1.32x-1.69x across B=1..8, SL=6..12 (<=96 tokens).
+    raw = os.getenv("SGLANG_SM89_WY_GDN_MAX_BF16_TOKENS", "96").strip()
     try:
         return int(raw)
     except ValueError:
-        return 32
+        return 96
 
 
 def _force_wy_cuda(force_cuda: bool) -> bool:

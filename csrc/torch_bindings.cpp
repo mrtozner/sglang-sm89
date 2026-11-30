@@ -13,6 +13,9 @@ TORCH_LIBRARY(sglang_sm89, m) {
         "sparse_vocab_proj_fp8("
         "Tensor hidden, Tensor weight, Tensor weight_scale, Tensor vocab_mask, Tensor(a!) out) -> ()");
     m.def(
+        "dense_vocab_proj_bf16_to_fp32("
+        "Tensor hidden, Tensor weight, Tensor(a!) out) -> ()");
+    m.def(
         "select_sparse_vocab_proj("
         "Tensor vocab_mask_cpu, int vocab_size, int k_chunk=8, float max_eff_row_ratio=0.55) -> bool");
     m.def(
@@ -38,6 +41,7 @@ TORCH_LIBRARY(sglang_sm89, m) {
 TORCH_LIBRARY_IMPL(sglang_sm89, CUDA, m) {
     m.impl("sparse_vocab_proj_bf16", &sglang_sm89::sparse_vocab_proj_bf16);
     m.impl("sparse_vocab_proj_fp8", &sglang_sm89::sparse_vocab_proj_fp8);
+    m.impl("dense_vocab_proj_bf16_to_fp32", &sglang_sm89::dense_vocab_proj_bf16_to_fp32);
     m.impl("wy_gdn_replayssm_verify", &sglang_sm89::wy_gdn_replayssm_verify_cuda);
     m.impl("wy_gdn_replayssm_flush_fold", &sglang_sm89::wy_gdn_replayssm_flush_fold_cuda);
 }
@@ -58,6 +62,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def(
         "coupled_refine_step_cpu",
         &sglang_sm89::coupled_refine_step_cpu,
+        py::arg("mask_row_cpu"),
+        py::arg("draft_row_cpu"),
+        py::arg("cand_row_cpu"),
+        py::arg("q_row_cpu"),
+        py::arg("pos"),
+        py::arg("vocab_size"),
+        py::arg("is_greedy"),
+        py::arg("allow_forced_single"),
+        py::arg("u_draw"),
+        py::arg("reset_mask") = false);
+    m.def(
+        "coupled_refine_step_with_survival_cpu",
+        &sglang_sm89::coupled_refine_step_with_survival_cpu,
         py::arg("mask_row_cpu"),
         py::arg("draft_row_cpu"),
         py::arg("cand_row_cpu"),

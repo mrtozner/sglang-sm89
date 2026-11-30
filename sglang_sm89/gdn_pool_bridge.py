@@ -1,4 +1,4 @@
-"""Clean-room GDN ReplaySSM bridge for DFlash2/DSpark on SGLang 0.5.23."""
+"""Clean-room GDN ReplaySSM bridge for DFlash2/DSpark on SGLang 0.5.23 (auto-passthrough on main)."""
 
 from __future__ import annotations
 
@@ -10,15 +10,41 @@ import torch
 logger = logging.getLogger(__name__)
 
 
+def _has_native_gdn_replayssm_pool(fn: Any) -> bool:
+    """Return True if upstream _build_hybrid_req_pool natively enables GDN ReplaySSM (#46185+)."""
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        return False
+    for const in code.co_consts:
+        if isinstance(const, str) and "requires a KDA" in const:
+            return False
+    names = set(code.co_names) | set(code.co_varnames)
+    return "enable_linear_replayssm_spec" in names and "hybrid_gdn_config" in names
+
+
+def _has_native_gdn_replayssm_commit(fn: Any) -> bool:
+    """Return True if upstream update_mamba_state_after_mtp_verify natively commits GDN ReplaySSM."""
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        return False
+    names = set(code.co_names) | {c for c in code.co_consts if isinstance(c, str)}
+    return (
+        "commit_gdn_replayssm_after_verify" in names
+        or "commit_gdn_replayssm_fold_after_verify" in names
+        or "replayssm_cache_base" in names
+    )
+
+
 def around_build_hybrid_req_pool(original_fn: Any, configurator: Any, *args: Any, **kwargs: Any):
     """Enable ReplaySSM pool allocation for DFLASH/DSPARK GDN models via sentinel guard.
 
-    SGLang's KVCacheConfigurator._build_hybrid_req_pool checks only
-    ``self.hybrid_kda_config is None`` and ``self.hybrid_kda_config is not None``
-    when gating speculative ReplaySSM pools. Temporarily attaching a sentinel
-    object inside ``try ... finally`` lets upstream build the exact pool without
-    duplicating constructor arguments.
+    On upstream SGLang main (#46185+) where GDN ReplaySSM is natively supported, passes
+    straight through without mutating ``hybrid_kda_config``. On SGLang 0.5.23, temporarily
+    attaches a sentinel object inside ``try ... finally`` to bypass the KDA-only ValueError.
     """
+    if _has_native_gdn_replayssm_pool(original_fn):
+        return original_fn(configurator, *args, **kwargs)
+
     from sglang.srt.mem_cache.kv_cache_configurator import get_exec, get_spec
 
     spec_cfg = get_spec()
@@ -80,9 +106,25 @@ def around_update_mamba_state_after_mtp_verify(
     **kwargs: Any,
 ) -> None:
     """Route HybridLinearAttnBackend GDN MTP state updates through ReplaySSM kernels."""
+    if _has_native_gdn_replayssm_commit(original_fn):
+        return original_fn(
+            backend,
+            last_correct_step_indices,
+            mamba_track_indices,
+            mamba_steps_to_track,
+            model,
+            req_pool_indices,
+            *args,
+            **kwargs,
+        )
+
     linear_backend = getattr(backend, "linear_attn_backend", None)
     req_pool = getattr(linear_backend, "req_to_token_pool", None)
-    mamba_pool = getattr(req_pool, "mamba_pool", None) if req_pool is not None else None
+    mamba_pool = (
+        getattr(req_pool, "mamba_pool", None)
+        if req_pool is not None
+        else getattr(linear_backend, "state_pool", None)
+    )
 
     is_kda = bool(getattr(mamba_pool, "replayssm_is_kda", False)) if mamba_pool is not None else False
     has_fold = bool(getattr(mamba_pool, "replayssm_spec_fold", False)) if mamba_pool is not None else False

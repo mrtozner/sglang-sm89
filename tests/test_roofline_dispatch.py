@@ -135,7 +135,7 @@ def test_get_logits_deferral_state_machine_graph_prefill_replay(monkeypatch: pyt
         model_config=SimpleNamespace(vocab_size=16, hidden_size=8),
         num_tokens_per_req=4,
     )
-    ext_buf = torch.zeros((8, 16), dtype=torch.bfloat16)
+    ext_buf = torch.zeros((8, 16), dtype=torch.float32)
 
     def _orig_get_logits(_self, h, lm_h, _meta, embedding_bias=None, use_logits_buffer=True):
         return h @ lm_h.weight.T
@@ -180,7 +180,7 @@ def test_get_logits_deferral_state_machine_graph_prefill_replay(monkeypatch: pyt
 
         around_tp_worker_forward_batch_generation(_replay_forward, tp_w, is_verify=True)
         before_apply_dflash_verify_logits_adjustments()
-        assert torch.allclose(ext_buf[:4], h_verify @ weight.T)
+        assert torch.allclose(ext_buf[:4], (h_verify @ weight.T).float())
     finally:
         _STEP_TLS.stack.pop()
         clear_target_verify_tls()
@@ -210,7 +210,7 @@ def _make_23_fixture(n_vocab: int = 64, hidden_dim: int = 8):
     hidden = torch.zeros((2, hidden_dim), dtype=torch.bfloat16)
     hidden[:, 0] = 1.0
     hidden[:, 1] = 1.0
-    ext_buf = torch.full((4, n_vocab), 123.0, dtype=torch.bfloat16)
+    ext_buf = torch.full((4, n_vocab), 123.0, dtype=torch.float32)
     lm_head = SimpleNamespace(weight=weight)
     lp = LogitsProcessor()
     model = torch.nn.Module()
@@ -226,6 +226,65 @@ def _make_23_fixture(n_vocab: int = 64, hidden_dim: int = 8):
         return h @ lm_h.weight.T
 
     return lp, model, lm_head, weight, hidden, ext_buf, meta, _orig_get_logits
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_dflash_verify_preserves_small_fp32_logit_bias(
+    monkeypatch: pytest.MonkeyPatch, sparse: bool
+) -> None:
+    from types import SimpleNamespace
+
+    import sglang_sm89.vocab_projection as vp
+    from sglang_sm89.coupled_grammar import _STEP_TLS
+
+    lp, model, lm_head, weight, hidden, _ext_buf, meta, original = _make_23_fixture()
+    hidden[:, :2] = 16
+    weight[0, 0] = weight[1, 1] = 1
+    meta.next_token_logits_buffer = None
+    tp_worker = SimpleNamespace(model_runner=SimpleNamespace(model=model))
+    dflash_worker = SimpleNamespace(target_worker=tp_worker, _target_logits_processor=lp)
+    monkeypatch.delenv("SGLANG_SM89_FP8_VERIFY_HEAD", raising=False)
+    if sparse:
+        monkeypatch.setattr(vp, "ensure_extension_loaded", lambda: True)
+
+        def project_sparse(states, weights, _mask, *, out):
+            assert out.dtype == torch.float32
+            out.copy_((states @ weights.T).float())
+            out[:, 2:] = -torch.inf
+            return out
+
+        monkeypatch.setattr(vp, "sparse_vocab_bf16_lm_head", project_sparse)
+
+    def eager_verify(_tp, **_kwargs):
+        logits = vp.around_target_get_logits(original, lp, hidden, lm_head, meta)
+        return SimpleNamespace(
+            can_run_cuda_graph=False,
+            logits_output=SimpleNamespace(next_token_logits=logits),
+        )
+
+    _STEP_TLS.stack.append((dflash_worker, SimpleNamespace(), None))
+    try:
+        result = vp.around_tp_worker_forward_batch_generation(eager_verify, tp_worker, is_verify=True)
+        if sparse:
+            assert vp._VERIFY_TLS.pending is not None
+            vp._VERIFY_TLS.pending.update(
+                use_sparse=True, vocab_mask_gpu=torch.tensor([[3, 0], [3, 0]], dtype=torch.int32)
+            )
+        vp.before_apply_dflash_verify_logits_adjustments()
+        assert not hasattr(lp, "_sm89_bf16_projection_scratch")
+        logits = result.logits_output.next_token_logits
+        assert logits.dtype == torch.float32
+        bias = torch.zeros(logits.shape[1], dtype=torch.float32)
+        bias[1] = 0.01
+        baseline = (hidden @ weight.T).float()
+        if sparse:
+            baseline[:, 2:] = -torch.inf
+        logits.add_(bias.to(logits.dtype))
+        torch.testing.assert_close(logits, baseline + bias, rtol=0, atol=0)
+        assert logits.argmax(dim=-1).tolist() == [1, 1]
+    finally:
+        _STEP_TLS.stack.pop()
+        vp.clear_target_verify_tls()
 
 
 def test_codex_p1_direct_target_verify_outside_dflash_computes_logits() -> None:
@@ -452,7 +511,7 @@ def test_valid_dflash_capture_and_verify_eager_and_graph_dense_and_sparse(
 
     def _mock_sparse_bf16(h, w, m, out=None):
         sparse_calls.append(True)
-        torch.mm(h, w.T, out=out)
+        out.copy_(torch.mm(h, w.T))
         active = ((m[:, 0].unsqueeze(1) >> torch.arange(64, device=m.device)) & 1).bool()
         out.masked_fill_(~active, float("-inf"))
         return out
@@ -909,7 +968,7 @@ def test_codex_p1_graph16_then_eager24_then_graph16_preserves_captured_arena(
 
     def _mock_sparse_bf16(h, w, m, out=None):
         sparse_calls.append(int(h.shape[0]))
-        torch.mm(h, w.T, out=out)
+        out.copy_(torch.mm(h, w.T))
         active = ((m[:, 0].unsqueeze(1) >> torch.arange(64, device=m.device)) & 1).bool()
         out.masked_fill_(~active, float("-inf"))
         return out
@@ -939,6 +998,7 @@ def test_codex_p1_graph16_then_eager24_then_graph16_preserves_captured_arena(
                     device=torch.device("cpu"),
                 )
             materialize_deferred_target_logits()
+            assert captured_logits_slots[0].dtype == torch.float32
             assert torch.equal(
                 captured_logits_slots[0][:, :2],
                 torch.tensor([[2.0, 3.0]], dtype=torch.bfloat16).expand(128, 2),
@@ -993,3 +1053,340 @@ def test_codex_p1_graph16_then_eager24_then_graph16_preserves_captured_arena(
     _run_eager(32, 5.0, 7.0)
     _run_graph16_replay(use_sparse=False)
     assert lp._sm89_graph_hidden_arena.data_ptr() == captured_hidden_ptr
+
+
+def test_redundant_grammar_mask_apply_skip_and_custom_lp_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skip GrammarMask.apply when sparse kernel masked, preserve penalties, fallback on custom LP."""
+    import sys
+    import types
+    import sglang_sm89.vocab_projection as vp
+    from sglang_sm89.coupled_grammar import _STEP_TLS
+
+    lp, model, lm_head, weight, hidden, ext_buf, meta, orig_fn = _make_23_fixture()
+    tp_w = SimpleNamespace(model_runner=SimpleNamespace(model=model))
+    dflash_w = SimpleNamespace(_target_worker=tp_w, _target_logits_processor=lp)
+    mask_cpu = torch.zeros((2, 2), dtype=torch.int32)
+    mask_cpu[:, 0] = 0b11
+
+    class _CountingGrammar:
+        def __init__(self) -> None:
+            self.apply_calls = 0
+
+        def apply_vocab_mask(self, *, logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
+            self.apply_calls += 1
+            active = ((vocab_mask[:, 0].unsqueeze(1) >> torch.arange(64, device=logits.device)) & 1).bool()
+            logits.masked_fill_(~active, float("-inf"))
+
+    def _run_case(*, use_sparse: bool, has_custom_lp: bool, main_facts_custom: bool = False, copy_logits: bool = False):
+        g = _CountingGrammar()
+        spec_pkg = types.ModuleType("sglang.srt.speculative")
+        spec_utils_mod = types.ModuleType("sglang.srt.speculative.spec_utils")
+        spec_utils_mod.generate_token_bitmask = lambda _reqs, _t0, _t1, _v: (mask_cpu, g)
+        spec_utils_mod.GrammarMask = lambda gr, m: SimpleNamespace(
+            grammar=gr, vocab_mask=m, apply=lambda lg: gr.apply_vocab_mask(logits=lg, vocab_mask=m)
+        )
+        monkeypatch.setitem(sys.modules, "sglang", types.ModuleType("sglang"))
+        monkeypatch.setitem(sys.modules, "sglang.srt", types.ModuleType("sglang.srt"))
+        monkeypatch.setitem(sys.modules, "sglang.srt.speculative", spec_pkg)
+        monkeypatch.setitem(sys.modules, "sglang.srt.speculative.spec_utils", spec_utils_mod)
+        monkeypatch.setattr(vp, "ensure_extension_loaded", lambda: True)
+        monkeypatch.setattr(vp, "select_sparse_vocab_proj", lambda *_a, **_k: use_sparse)
+
+        def _mock_sparse(h, w, m, out=None):
+            out.copy_((h @ w.T).float())
+            active = ((m[:, 0].unsqueeze(1) >> torch.arange(64, device=m.device)) & 1).bool()
+            out.masked_fill_(~active, float("-inf"))
+            return out
+
+        monkeypatch.setattr(vp, "sparse_vocab_bf16_lm_head", _mock_sparse)
+        vp.clear_target_verify_tls()
+        ext_buf.fill_(123.0)
+        _STEP_TLS.stack.append((dflash_w, SimpleNamespace(has_grammar=True), None))
+        try:
+            def _eager(_tp, **_kw):
+                out = vp.around_target_get_logits(orig_fn, lp, hidden, lm_head, meta)
+                return SimpleNamespace(can_run_cuda_graph=False, logits_output=SimpleNamespace(next_token_logits=out))
+
+            res = vp.around_tp_worker_forward_batch_generation(_eager, tp_w, is_verify=True)
+            s_info = SimpleNamespace(
+                vocab_size=64,
+                grammar_mask="stale",
+                has_custom_logit_processor=has_custom_lp,
+                facts=SimpleNamespace(custom_logit_processor=main_facts_custom),
+            )
+            gm = vp.around_build_grammar_vocab_mask(
+                lambda *_a, **_k: None,
+                reqs=[],
+                tree=SimpleNamespace(resolve=lambda: (None, None)),
+                sampling_info=s_info,
+                device=torch.device("cpu"),
+            )
+            vp.before_apply_dflash_verify_logits_adjustments()
+            logits = res.logits_output.next_token_logits
+            # Apply finite penalty & small FP32 bias before grammar_mask.apply
+            penalty = torch.full((64,), -0.25, dtype=torch.float32)
+            penalty[1] = 0.01
+            logits.add_(penalty)
+            target_logits = logits.clone() if copy_logits else logits
+            gm.apply(target_logits)
+            return g.apply_calls, target_logits
+        finally:
+            _STEP_TLS.stack.pop()
+            vp.clear_target_verify_tls()
+
+    # 1. Sparse + no custom LP -> apply_vocab_mask skipped, -inf preserved across finite penalty!
+    calls, lg = _run_case(use_sparse=True, has_custom_lp=False)
+    assert calls == 0
+    assert torch.all(torch.isneginf(lg[:, 2:]))
+    torch.testing.assert_close(lg[:, :2], torch.tensor([[1.75, 3.01], [1.75, 3.01]]))
+
+    # 2. Custom logit processor (0.5.23 flag) -> must NOT skip apply_vocab_mask.
+    calls_c1, _ = _run_case(use_sparse=True, has_custom_lp=True)
+    assert calls_c1 == 1
+
+    # 3. Custom logit processor (main facts flag) -> must NOT skip apply_vocab_mask.
+    calls_c2, _ = _run_case(use_sparse=True, has_custom_lp=False, main_facts_custom=True)
+    assert calls_c2 == 1
+
+    # 4. Dense fallback -> must NOT skip apply_vocab_mask.
+    calls_d, lg_d = _run_case(use_sparse=False, has_custom_lp=False)
+    assert calls_d == 1
+    assert torch.all(torch.isneginf(lg_d[:, 2:]))
+
+    # 5. Different tensor (e.g. watermark copy) -> self-checking wrapper falls back to apply_vocab_mask.
+    calls_w, _ = _run_case(use_sparse=True, has_custom_lp=False, copy_logits=True)
+    assert calls_w == 1
+
+
+def test_eager_non_grammar_bypasses_deferral_unless_fp8_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Eager non-grammar steps bypass deferral when FP8 verify head is disabled."""
+    import sglang_sm89.vocab_projection as vp
+    from sglang_sm89.coupled_grammar import _STEP_TLS
+
+    lp, model, lm_head, weight, hidden, ext_buf, meta, orig_fn = _make_23_fixture()
+    tp_w = SimpleNamespace(model_runner=SimpleNamespace(model=model))
+    dflash_w = SimpleNamespace(_target_worker=tp_w, _target_logits_processor=lp)
+    orig_calls: list[int] = []
+
+    def _counting_orig(_self, h, lm_h, _meta, embedding_bias=None, use_logits_buffer=True):
+        orig_calls.append(1)
+        return (h @ lm_h.weight.T).float()
+
+    monkeypatch.delenv("SGLANG_SM89_FP8_VERIFY_HEAD", raising=False)
+    for batch_obj in (
+        SimpleNamespace(has_grammar=False),
+        SimpleNamespace(sampling_info=SimpleNamespace(facts=SimpleNamespace(grammar=False))),
+    ):
+        vp.clear_target_verify_tls()
+        _STEP_TLS.stack.append((dflash_w, batch_obj, None))
+        try:
+            def _eager(_tp, **_kw):
+                out = vp.around_target_get_logits(_counting_orig, lp, hidden, lm_head, meta)
+                return SimpleNamespace(can_run_cuda_graph=False, logits_output=SimpleNamespace(next_token_logits=out))
+
+            res = vp.around_tp_worker_forward_batch_generation(_eager, tp_w, is_verify=True)
+            assert vp._VERIFY_TLS.pending is None
+            assert torch.allclose(res.logits_output.next_token_logits, (hidden @ weight.T).float())
+        finally:
+            _STEP_TLS.stack.pop()
+            vp.clear_target_verify_tls()
+    assert len(orig_calls) == 2
+
+    # When SGLANG_SM89_FP8_VERIFY_HEAD=1, eager non-grammar still defers.
+    monkeypatch.setenv("SGLANG_SM89_FP8_VERIFY_HEAD", "1")
+    monkeypatch.setattr(vp, "_get_fp8_verify_bundle", lambda _lp, _w: None)
+    _STEP_TLS.stack.append((dflash_w, SimpleNamespace(has_grammar=False), None))
+    try:
+        def _eager_fp8(_tp, **_kw):
+            out = vp.around_target_get_logits(_counting_orig, lp, hidden, lm_head, meta)
+            return SimpleNamespace(can_run_cuda_graph=False, logits_output=SimpleNamespace(next_token_logits=out))
+
+        vp.around_tp_worker_forward_batch_generation(_eager_fp8, tp_w, is_verify=True)
+        assert vp._VERIFY_TLS.pending is not None
+    finally:
+        _STEP_TLS.stack.pop()
+        vp.clear_target_verify_tls()
+
+
+@pytest.mark.parametrize("min_survival", [0.0, 0.25, 0.6])
+@pytest.mark.parametrize("sam_graft", [False, True])
+def test_bitmask_cache_exact_parity_with_su_generate_token_bitmask_and_rollback(
+    monkeypatch: pytest.MonkeyPatch, min_survival: float, sam_graft: bool
+) -> None:
+    """Bitmask cache + tail completion matches SGLang su.generate_token_bitmask bit-for-bit."""
+    import sys
+    import types
+    import sglang_sm89.vocab_projection as vp
+    from sglang_sm89.coupled_grammar import (
+        _STEP_TLS,
+        after_draft_runner_forward,
+        around_dflash_forward_batch_generation,
+        around_grammar_tree_from_linear_chain,
+        complete_cached_verify_bitmask,
+    )
+
+    vocab_size = 2051  # odd tail word (65 int32 words, 3 valid bits in word 64)
+    block_size = 8
+    words = (vocab_size + 31) // 32
+
+    class _StatefulGrammar:
+        def __init__(self, max_len: int, base_tok: int, *, init_hist: list[int] | None = None) -> None:
+            self.max_len = max_len
+            self.base_tok = base_tok
+            self.history = list(init_hist or [])
+            self.fill_calls = 0
+
+        def is_terminated(self) -> bool:
+            return len(self.history) >= self.max_len
+
+        def allocate_vocab_mask(self, *, vocab_size: int, batch_size: int, device: str) -> torch.Tensor:
+            return torch.full((batch_size, (vocab_size + 31) // 32), -1, dtype=torch.int32, device=device)
+
+        def fill_vocab_mask(self, bitmask: torch.Tensor, row_idx: int) -> None:
+            self.fill_calls += 1
+            bitmask[row_idx].zero_()
+            step = len(self.history)
+            if step == 0:
+                allowed = (self.base_tok,)  # forced single |V| == 1
+            else:
+                prev = self.history[-1]
+                allowed = (
+                    (self.base_tok + step) % vocab_size,
+                    (self.base_tok + step + 3) % vocab_size,
+                    (prev + 7) % vocab_size,
+                    vocab_size - 1,  # highest valid bit in odd tail word
+                )
+            for tok in allowed:
+                bitmask[row_idx, tok >> 5] |= 1 << (tok & 31)
+
+        def accept_token(self, tok: int) -> None:
+            self.history.append(int(tok))
+
+        def rollback(self, n: int) -> None:
+            assert n > 0
+            del self.history[-n:]
+
+    def _ref_generate_token_bitmask(reqs, next_tok, next_sib, draft_toks, v_size):
+        alloc = None
+        g_handle = None
+        bs_r, chain_len = draft_toks.shape
+        for i, req in enumerate(reqs):
+            if req.grammar is None:
+                continue
+            if alloc is None:
+                alloc = req.grammar.allocate_vocab_mask(
+                    vocab_size=v_size, batch_size=draft_toks.numel(), device="cpu"
+                )
+            g_handle = req.grammar
+            row_slice = alloc[i * chain_len : (i + 1) * chain_len]
+
+            def dfs(curr: int, parent: int) -> None:
+                if curr == 0:
+                    ok = True
+                else:
+                    tok = int(draft_toks[i, curr].item())
+                    ok = (tok < v_size) and ((int(row_slice[parent, tok // 32].item()) & (1 << (tok % 32))) != 0)
+                if ok:
+                    if curr != 0:
+                        req.grammar.accept_token(int(draft_toks[i, curr].item()))
+                    if not req.grammar.is_terminated():
+                        req.grammar.fill_vocab_mask(row_slice, curr)
+                        nxt = int(next_tok[i, curr].item())
+                        if nxt != -1:
+                            dfs(nxt, curr)
+                    if curr != 0:
+                        req.grammar.rollback(1)
+
+            dfs(0, -1)
+        return alloc, g_handle
+
+    # Mixed batch of 4 reqs: full live, early-terminating, already-terminated, and no grammar.
+    g0 = _StatefulGrammar(max_len=16, base_tok=10)
+    g1 = _StatefulGrammar(max_len=4, base_tok=40)
+    g2 = _StatefulGrammar(max_len=2, base_tok=80, init_hist=[80, 81])
+    reqs = [
+        SimpleNamespace(rid="r0", grammar=g0, origin_input_ids=[1, 10, 11, 14, 21, 28, 35, 42], output_ids=[]),
+        SimpleNamespace(rid="r1", grammar=g1, origin_input_ids=[2, 40, 41, 44], output_ids=[]),
+        SimpleNamespace(rid="r2", grammar=g2, origin_input_ids=[3, 80, 81], output_ids=[]),
+        SimpleNamespace(rid="r3", grammar=None, origin_input_ids=[4, 5, 6], output_ids=[]),
+    ]
+    bs = len(reqs)
+    torch.manual_seed(42)
+    verify_ids = torch.tensor(
+        [
+            [1, 10, 11, 999, 13, 14, 15, 16],
+            [2, 40, 999, 42, 43, 44, 45, 46],
+            [3, 80, 81, 82, 83, 84, 85, 86],
+            [4, 5, 6, 7, 8, 9, 10, 11],
+        ],
+        dtype=torch.int64,
+    )
+    cand = torch.tensor([[[10, 11, 14, 999]]]).repeat(bs, block_size - 1, 1)
+    q = torch.tensor([[[0.25, 0.25, 0.25, 0.25]]]).repeat(bs, block_size - 1, 1)
+    q[0, 2:, :] = torch.tensor([0.2, 0.2, 0.2, 0.4])  # low max_q for SAM graft path
+
+    class _DummyRunner:
+        def forward(self):
+            return SimpleNamespace(can_run_graph=False)
+
+    worker = SimpleNamespace(
+        target_worker=SimpleNamespace(model_runner=SimpleNamespace(model_config=SimpleNamespace(vocab_size=vocab_size))),
+        draft_model_runner=_DummyRunner(),
+        _draft_sampler=None,
+        _selector_sample=(cand, q),
+    )
+    batch = SimpleNamespace(
+        has_grammar=True,
+        reqs=reqs,
+        sampling_info=SimpleNamespace(
+            vocab_size=vocab_size,
+            is_all_greedy=False,
+            temperatures=torch.tensor([0.0, 0.6, 0.6, 0.6]),
+            top_ks=torch.tensor([4, 4, 4, 4]),
+        ),
+    )
+
+    monkeypatch.setenv("SGLANG_SM89_GRAMMAR_MIN_SURVIVAL", str(min_survival))
+    monkeypatch.setenv("SGLANG_SM89_SAM_GRAFT", "1" if sam_graft else "0")
+    monkeypatch.setenv("SGLANG_SM89_BITMASK_CACHE", "1")
+
+    next_tok = torch.full((bs, block_size), -1, dtype=torch.int64)
+    next_tok[:, :-1] = torch.arange(1, block_size, dtype=torch.int64)
+    next_sib = torch.full((bs, block_size), -1, dtype=torch.int64)
+    tree_holder: list[Any] = []
+
+    def _step(w, _b):
+        res = w.draft_model_runner.forward()
+        after_draft_runner_forward(res, w.draft_model_runner)
+        t = around_grammar_tree_from_linear_chain(
+            lambda _cls, v: SimpleNamespace(resolve=lambda: (next_tok, next_sib, v.clone())),
+            object,
+            verify_ids,
+        )
+        # Verify Badc rollback invariance immediately after Step B!
+        assert g0.history == [] and g1.history == [] and g2.history == [80, 81]
+        tree_holder.append(t)
+        cached = complete_cached_verify_bitmask(reqs, t, vocab_size)
+        assert cached is not None
+        mask_cached, g_handle, _is_pin = cached
+        # Verify Badc rollback invariance immediately after Step D!
+        assert g0.history == [] and g1.history == [] and g2.history == [80, 81]
+        return mask_cached, g_handle
+
+    mask_cached, g_handle = around_dflash_forward_batch_generation(_step, worker, batch)
+    assert g_handle is g2
+    assert mask_cached.shape == (bs * block_size, words)
+
+    # Without early-stop or SAM invalidation, g0 did 7 (Step B) + 1 (Step D) = 8 exact fills (zero redundancy!).
+    if min_survival == 0.0 and not sam_graft:
+        assert g0.fill_calls == block_size
+        assert g1.fill_calls == 4  # terminated after 4 tokens, zero wasted fills
+        assert g2.fill_calls == 0
+
+    # Compare BIT-FOR-BIT against exact upstream su.generate_token_bitmask on the post-refinement verify_ids!
+    ref_mask, ref_g = _ref_generate_token_bitmask(reqs, next_tok, next_sib, verify_ids, vocab_size)
+    assert ref_g is g2
+    assert torch.equal(mask_cached, ref_mask), "Bitmask cache diverged from su.generate_token_bitmask!"
+    assert g0.history == [] and g1.history == [] and g2.history == [80, 81]

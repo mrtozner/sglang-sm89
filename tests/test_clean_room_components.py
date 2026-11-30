@@ -235,3 +235,63 @@ def test_profiles_use_loopback_ports_only():
         text = pf.read_text(encoding="utf-8")
         assert "127.0.0.1:30000:30000" in text
         assert "'30000:30000'" not in text and '"30000:30000"' not in text
+
+
+def test_gdn_pool_bridge_auto_passthrough_on_upstream_main():
+    """Upstream main (#46185+) native ReplaySSM pool & commit pass straight through untouched."""
+    from sglang_sm89.gdn_pool_bridge import (
+        _has_native_gdn_replayssm_commit,
+        _has_native_gdn_replayssm_pool,
+        around_build_hybrid_req_pool,
+        around_update_mamba_state_after_mtp_verify,
+    )
+
+    observed = {}
+
+    def main_build_hybrid_req_pool(self):
+        enable_linear_replayssm_spec = True and (self.hybrid_gdn_config is not None)
+        observed["kda_untouched"] = self.hybrid_kda_config is None
+        observed["enabled"] = enable_linear_replayssm_spec
+        return "main_pool_ok"
+
+    def main_update_mamba_state(
+        self, last_correct_step_indices, mamba_track_indices, mamba_steps_to_track, model, req_pool_indices=None
+    ):
+        _ = getattr(self, "replayssm_cache_base", None)
+        commit_gdn_replayssm_after_verify = lambda: "main_commit_ok"
+        observed["commit_ran"] = True
+        return commit_gdn_replayssm_after_verify()
+
+    assert _has_native_gdn_replayssm_pool(main_build_hybrid_req_pool) is True
+    assert _has_native_gdn_replayssm_commit(main_update_mamba_state) is True
+
+    cfg = SimpleNamespace(hybrid_kda_config=None, hybrid_gdn_config=object())
+    assert around_build_hybrid_req_pool(main_build_hybrid_req_pool, cfg) == "main_pool_ok"
+    assert observed["kda_untouched"] is True
+
+    around_update_mamba_state_after_mtp_verify(
+        main_update_mamba_state,
+        SimpleNamespace(),
+        torch.tensor([1]),
+        None,
+        None,
+        None,
+    )
+    assert observed["commit_ran"] is True
+
+
+def test_autotune_rotated_l2_pool_and_dense_buckets():
+    from sglang_sm89.autotune_fp8 import (
+        DENSE_M_BUCKETS,
+        MIN_ROTATED_L2_MIB,
+        STOCK_DEFAULT_CONFIG,
+        compute_rotated_pool_slots,
+    )
+
+    assert set((1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024, 2048, 4096)).issubset(
+        set(DENSE_M_BUCKETS)
+    )
+    assert STOCK_DEFAULT_CONFIG["BLOCK_SIZE_K"] == 128
+    for n, k in ((14336, 5120), (16384, 5120), (34816, 5120), (5120, 17408), (5120, 6144)):
+        slots = compute_rotated_pool_slots(n, k)
+        assert slots * n * k >= MIN_ROTATED_L2_MIB * 1024 * 1024

@@ -2,11 +2,14 @@
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 
 namespace sglang_sm89 {
@@ -17,8 +20,30 @@ constexpr int kThreadsPerBlock = 128;
 constexpr int kSmemRows = 64;
 constexpr int kChunkM = 8;
 
-__device__ __forceinline__ __nv_bfloat16 dev_bf16_neg_inf() {
+template <typename OutT>
+__device__ __forceinline__ OutT dev_neg_inf();
+
+template <>
+__device__ __forceinline__ __nv_bfloat16 dev_neg_inf<__nv_bfloat16>() {
     return __ushort_as_bfloat16(static_cast<uint16_t>(0xFF80u));
+}
+
+template <>
+__device__ __forceinline__ float dev_neg_inf<float>() {
+    return -INFINITY;
+}
+
+template <typename OutT>
+__device__ __forceinline__ OutT convert_logit_bf16_rounded(float val);
+
+template <>
+__device__ __forceinline__ __nv_bfloat16 convert_logit_bf16_rounded<__nv_bfloat16>(float val) {
+    return __float2bfloat16(val);
+}
+
+template <>
+__device__ __forceinline__ float convert_logit_bf16_rounded<float>(float val) {
+    return __bfloat162float(__float2bfloat16(val));
 }
 
 __device__ __forceinline__ float2 bf16_pair_to_float2(uint32_t raw_bits) {
@@ -126,12 +151,12 @@ __device__ __forceinline__ float select_slot(
     return (slot == 6) ? a6 : a7;
 }
 
-template <bool USE_FP8>
+template <bool USE_FP8, typename OutT>
 __device__ __forceinline__ void eval_warp_row_group(
     const __nv_bfloat16* __restrict__ hidden,
     const void* __restrict__ weight,
     float row_scale,
-    __nv_bfloat16* __restrict__ out,
+    OutT* __restrict__ out,
     const uint8_t* __restrict__ m_offsets,
     int m_base,
     int m0,
@@ -234,19 +259,19 @@ __device__ __forceinline__ void eval_warp_row_group(
         if (lane == 0) {
             const int m_idx = m_base + static_cast<int>(m_offsets[m0 + j]);
             out[static_cast<size_t>(m_idx) * N + row] =
-                __float2bfloat16(sum * row_scale);
+                convert_logit_bf16_rounded<OutT>(sum * row_scale);
         }
     }
 }
 
-template <bool USE_FP8>
+template <bool USE_FP8, typename OutT>
 __global__ void __launch_bounds__(kThreadsPerBlock, 4)
 sparse_vocab_proj_tile64_kernel(
     const __nv_bfloat16* __restrict__ hidden,
     const void* __restrict__ weight,
     const float* __restrict__ weight_scale,
     const int32_t* __restrict__ vocab_mask,
-    __nv_bfloat16* __restrict__ out,
+    OutT* __restrict__ out,
     int M, int N, int K, int mask_words) {
     const int tid = threadIdx.x, warp_id = tid >> 5, lane = tid & 31;
     const int tile_id = blockIdx.x, row_base = tile_id * kTileV;
@@ -291,7 +316,7 @@ sparse_vocab_proj_tile64_kernel(
     __syncthreads();
 
     const uint64_t u_mask = s_tile_union;
-    const __nv_bfloat16 neg_inf = dev_bf16_neg_inf();
+    const OutT neg_inf = dev_neg_inf<OutT>();
 
     if (u_mask == 0ULL) {
         if (tile_rows == kTileV) {
@@ -389,7 +414,7 @@ sparse_vocab_proj_tile64_kernel(
 
             for (int m0 = 0; m0 < n_m; m0 += kChunkM) {
                 const int m_cnt = (m0 + kChunkM <= n_m) ? kChunkM : (n_m - m0);
-                eval_warp_row_group<USE_FP8>(
+                eval_warp_row_group<USE_FP8, OutT>(
                     hidden, weight, row_scale, out,
                     s_warp_m[warp_id], m_base, m0, m_cnt, row, N, K, lane);
             }
@@ -402,8 +427,9 @@ void validate_proj_inputs(
     const at::Tensor& vocab_mask, const at::Tensor& out, int k_align) {
     TORCH_CHECK(hidden.dim() == 2 && weight.dim() == 2 && vocab_mask.dim() == 2 && out.dim() == 2,
                 "All projection operands must be rank-2 tensors");
-    TORCH_CHECK(hidden.scalar_type() == at::kBFloat16 && out.scalar_type() == at::kBFloat16,
-                "hidden and out must be bfloat16");
+    TORCH_CHECK(hidden.scalar_type() == at::kBFloat16, "hidden must be bfloat16");
+    TORCH_CHECK(out.scalar_type() == at::kBFloat16 || out.scalar_type() == at::kFloat,
+                "out must be bfloat16 or float32");
     TORCH_CHECK(vocab_mask.scalar_type() == at::kInt, "vocab_mask must be int32");
     TORCH_CHECK(hidden.is_cuda() && weight.is_cuda() && vocab_mask.is_cuda() && out.is_cuda(),
                 "Projection operands must reside on CUDA");
@@ -437,16 +463,30 @@ void launch_sparse_vocab_proj(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     const dim3 grid((n_vocab + kTileV - 1) / kTileV, 1, 1);
     const dim3 block(kThreadsPerBlock, 1, 1);
-    sparse_vocab_proj_tile64_kernel<USE_FP8><<<grid, block, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(hidden.data_ptr()),
-        weight.data_ptr(),
-        scale_ptr,
-        vocab_mask.data_ptr<int32_t>(),
-        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
-        m_rows,
-        n_vocab,
-        k_dim,
-        mask_words);
+    if (out.scalar_type() == at::kFloat) {
+        sparse_vocab_proj_tile64_kernel<USE_FP8, float><<<grid, block, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(hidden.data_ptr()),
+            weight.data_ptr(),
+            scale_ptr,
+            vocab_mask.data_ptr<int32_t>(),
+            out.data_ptr<float>(),
+            m_rows,
+            n_vocab,
+            k_dim,
+            mask_words);
+    } else {
+        sparse_vocab_proj_tile64_kernel<USE_FP8, __nv_bfloat16><<<grid, block, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(hidden.data_ptr()),
+            weight.data_ptr(),
+            scale_ptr,
+            vocab_mask.data_ptr<int32_t>(),
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+            m_rows,
+            n_vocab,
+            k_dim,
+            mask_words);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 }  // namespace
@@ -470,6 +510,62 @@ void sparse_vocab_proj_fp8(
                 "weight_scale must be contiguous CUDA float32");
     TORCH_CHECK(weight_scale.numel() == weight.size(0), "weight_scale length must equal N");
     launch_sparse_vocab_proj<true>(hidden, weight, weight_scale.data_ptr<float>(), vocab_mask, out);
+}
+
+void dense_vocab_proj_bf16_to_fp32(
+    const at::Tensor& hidden,
+    const at::Tensor& weight,
+    at::Tensor& out) {
+    TORCH_CHECK(hidden.dim() == 2 && weight.dim() == 2 && out.dim() == 2,
+                "dense_vocab_proj_bf16_to_fp32 operands must be rank-2 tensors");
+    TORCH_CHECK(hidden.scalar_type() == at::kBFloat16 && weight.scalar_type() == at::kBFloat16,
+                "hidden and weight must be bfloat16");
+    TORCH_CHECK(out.scalar_type() == at::kFloat, "out must be float32");
+    TORCH_CHECK(hidden.is_cuda() && weight.is_cuda() && out.is_cuda(),
+                "dense_vocab_proj_bf16_to_fp32 operands must reside on CUDA");
+    TORCH_CHECK(hidden.is_contiguous() && weight.is_contiguous() && out.is_contiguous(),
+                "dense_vocab_proj_bf16_to_fp32 operands must be contiguous");
+
+    const int64_t m_rows = hidden.size(0);
+    const int64_t k_dim = hidden.size(1);
+    const int64_t n_vocab = weight.size(0);
+    TORCH_CHECK(weight.size(1) == k_dim, "weight K mismatch");
+    TORCH_CHECK(out.size(0) == m_rows && out.size(1) == n_vocab, "out shape mismatch");
+    if (m_rows == 0 || n_vocab == 0) return;
+    if (k_dim == 0) {
+        out.zero_();
+        return;
+    }
+
+    const at::cuda::OptionalCUDAGuard guard(hidden.device());
+    cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    // Row-major out[M, N] = hidden[M, K] @ weight[N, K]^T
+    // Column-major out^T[N, M] = weight_cm[K, N]^T @ hidden_cm[K, M]
+    const cublasStatus_t status = cublasGemmEx(
+        handle,
+        CUBLAS_OP_T,
+        CUBLAS_OP_N,
+        static_cast<int>(n_vocab),
+        static_cast<int>(m_rows),
+        static_cast<int>(k_dim),
+        &alpha,
+        weight.data_ptr(),
+        CUDA_R_16BF,
+        static_cast<int>(k_dim),
+        hidden.data_ptr(),
+        CUDA_R_16BF,
+        static_cast<int>(k_dim),
+        &beta,
+        out.data_ptr(),
+        CUDA_R_32F,
+        static_cast<int>(n_vocab),
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS,
+                "cublasGemmEx dense_vocab_proj_bf16_to_fp32 failed with status ",
+                static_cast<int>(status));
 }
 
 bool select_sparse_vocab_proj_cpu(

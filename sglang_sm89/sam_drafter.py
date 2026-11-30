@@ -382,6 +382,7 @@ def graft_sam_tail_drafts(
 
             if cand_cpu is not None and q_cpu is not None:
                 place_unique_at_slot0(cand_cpu[i, pos - 1], q_cpu[i, pos - 1], u_sam)
+                modified = True
 
             if int(draft_cpu[i, pos]) != u_sam:
                 draft_cpu[i, pos] = u_sam
